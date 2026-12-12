@@ -842,6 +842,39 @@ function recognizeLinesDetailed(canvas, templates, canvasFactory) {
   return rows.map(r => ({ text: recognizeOneBand(canvas, r.top, r.bottom, templates, canvasFactory), top: r.top, bottom: r.bottom }));
 }
 
+/**
+ * Lets the browser paint and handle input before the next chunk of work.
+ * @returns {Promise<void>} resolves on the next turn of the event loop
+ */
+function yieldToBrowser() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/**
+ * Same result as recognizeLinesDetailed, but gives the page back to the browser
+ * between lines, so a large image shows progress instead of freezing the page.
+ * (A Web Worker would need OffscreenCanvas and its own copy of this code,
+ * which a double-clicked local HTML file cannot load; yielding between lines
+ * keeps the page responsive without either.)
+ * @param {HTMLCanvasElement} canvas - the image
+ * @param {Array<object>} templates - glyph templates from renderTemplates
+ * @param {Function} canvasFactory - makes a canvas of a given width and height
+ * @param {Function} onProgress - called with (lineIndex, lineCount) before each line
+ * @returns {Promise<Array<{text: string, top: number, bottom: number}>>} the lines
+ */
+async function recognizeLinesProgressively(canvas, templates, canvasFactory, onProgress) {
+  const rows = refineRowBands(canvas, segmentRows(canvas, buildInkTester(canvas)));
+  const lines = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    onProgress(index, rows.length);
+    await yieldToBrowser();
+    const { top, bottom } = rows[index];
+    const text = recognizeOneBand(canvas, top, bottom, templates, canvasFactory);
+    lines.push({ text, top, bottom });
+  }
+  return lines;
+}
+
 function recognizeMultiLine(canvas, templates, canvasFactory) {
   return recognizeLinesDetailed(canvas, templates, canvasFactory).map(l => l.text);
 }

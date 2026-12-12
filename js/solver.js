@@ -1,513 +1,1171 @@
-/* ============================================================
-   SOLVER: memoized rule-based recursive solver (step-by-step derivations)
-   ============================================================ */
+/**
+ * Rule-based solver: a memoised recursive search that turns a probability
+ * query into a worked, step-by-step derivation.
+ *
+ * A node is solved by the first route that closes it: a stated fact, the
+ * structure of the expression (complement, inclusion-exclusion, independence,
+ * exclusivity, the conditional definition...), then the alternative routes
+ * (complement fact, independent events solved backwards, partitions, total
+ * probability) and finally, when the context carries a linear model, that
+ * model for the one stuck node.
+ *
+ * Depends on algebra.js; the optional fallback uses explainViaLinear (linear.js).
+ */
+/* global flatten, canonicalKey, pairKey, toLatex, toProbLatex, fmtNum */
+/* global parseCanonicalKey, explainViaLinear */
 
-function distributeIntersect(x, unionNode) {
-  if (unionNode.type === 'UNION') {
-    return { type: 'UNION', args: unionNode.args.map(u => flatten({ type: 'INTERSECT', args: [x, u] })) };
-  }
-  return flatten({ type: 'INTERSECT', args: [x, unionNode] });
+const RULE = {
+  complement: 'Quy tắc phần bù',
+  inclusionExclusion: 'Nguyên lý bù trừ (Inclusion–Exclusion)',
+  complementOfConditional: 'Phần bù của xác suất có điều kiện',
+  partitionCompletion: 'Phân hoạch phủ kín không gian mẫu',
+  totalProbability: 'Công thức xác suất toàn phần',
+  totalProbabilityPair: 'Công thức xác suất toàn phần (phân hoạch {E, Ē})',
+  independentInverse: 'Độc lập (suy ngược)',
+  bayes: 'Định lý Bayes',
+  bayesPair: 'Định lý Bayes (phân hoạch {E, Ē})',
+  exclusive: 'Xung khắc (mutually exclusive)',
+  independent: 'Độc lập (independent events)',
+  distribution: 'Luật phân phối (giao phân phối trên hợp)',
+  conditionalDefinition: 'Định nghĩa xác suất có điều kiện',
+  difference: 'Hiệu tập hợp (phần bù tương đối)',
+};
+
+const FLAT_FORMULA_MIN_SETS = 3;
+const FLAT_FORMULA_MAX_SETS = 4;
+const MAX_SPLIT_FACTORS = 8;
+const MAX_LINEAR_FALLBACK_REGIONS = 1024;
+const KEY_CONDITION_MARK = '|';
+
+/**
+ * Builds the outcome for a node whose probability is known.
+ * @param {number} numeric - the probability
+ * @returns {{numeric: number, latex: string, compound: boolean}} outcome
+ */
+function solved(numeric) {
+  return { numeric, latex: fmtNum(numeric), compound: false };
 }
 
+/**
+ * Tells whether an outcome carries a number.
+ * @param {{numeric: (number|null)}} outcome - result of solving a node
+ * @returns {boolean} true when the probability is known
+ */
+function isKnown(outcome) {
+  return typeof outcome.numeric === 'number';
+}
+
+/**
+ * Wraps an outcome's LaTeX in parentheses when it is subtracted or multiplied
+ * and is not self-delimiting (a bare number, one P(...), a product, a
+ * fraction). Without the parentheses a leading minus would negate only the
+ * first term of "X + Y - Z".
+ * @param {{latex: string, compound: boolean}} outcome - result of solving a node
+ * @returns {string} LaTeX text
+ */
+function wrapIfCompound(outcome) {
+  return outcome.compound ? `\\left(${outcome.latex}\\right)` : outcome.latex;
+}
+
+/**
+ * The complement of an expression, simplified.
+ * @param {object} node - set-expression node
+ * @returns {object} simplified complement node
+ */
+function complementOf(node) {
+  return flatten({ type: 'COMPLEMENT', arg: node });
+}
+
+/**
+ * Intersection of the nodes (the whole space when there are none).
+ * @param {Array<object>} nodes - set-expression nodes
+ * @returns {object} simplified node
+ */
+function intersectionOf(nodes) {
+  if (nodes.length === 0) {
+    return { type: 'UNIVERSE' };
+  }
+  if (nodes.length === 1) {
+    return nodes[0];
+  }
+  return flatten({ type: 'INTERSECT', args: nodes });
+}
+
+/**
+ * Union of the nodes.
+ * @param {Array<object>} nodes - at least one set-expression node
+ * @returns {object} simplified node
+ */
+function unionOf(nodes) {
+  return nodes.length === 1 ? nodes[0] : flatten({ type: 'UNION', args: nodes });
+}
+
+/**
+ * An atom node for a declared event name.
+ * @param {string} name - event name
+ * @returns {object} ATOM node
+ */
+function atomNode(name) {
+  return { type: 'ATOM', name };
+}
+
+/**
+ * Distributes an intersection over a union: X and (U1 or U2) becomes
+ * (X and U1) or (X and U2).
+ * @param {object} factor - node intersected with the union
+ * @param {object} unionNode - the union, or any node
+ * @returns {object} simplified node
+ */
+function distributeIntersect(factor, unionNode) {
+  if (unionNode.type !== 'UNION') {
+    return flatten({ type: 'INTERSECT', args: [factor, unionNode] });
+  }
+  const parts = unionNode.args.map(
+    (part) => flatten({ type: 'INTERSECT', args: [factor, part] }),
+  );
+  return { type: 'UNION', args: parts };
+}
+
+/**
+ * Tells whether every key belongs to one declared group of independent events.
+ * @param {Array<string>} keys - canonical keys
+ * @param {object} ctx - context with independentGroups
+ * @returns {boolean} true when one group holds them all
+ */
 function inSameIndependentGroup(keys, ctx) {
-  for (const grp of ctx.independentGroups) {
-    if (keys.every(k => grp.has(k))) return true;
-  }
-  return false;
+  return ctx.independentGroups.some((group) => keys.every((key) => group.has(key)));
 }
 
-// A context may declare one partition (ctx.partition) or several
-// (ctx.partitions); both spellings are read the same way.
+/**
+ * The declared partitions of a context. A context may carry one partition
+ * (ctx.partition) or several (ctx.partitions); both spellings read the same.
+ * @param {object} ctx - context
+ * @returns {Array<Array<string>>} non-empty partitions
+ */
 function partitionsOf(ctx) {
-  if (ctx.partitions) return ctx.partitions.filter(p => p && p.length);
+  if (ctx.partitions) {
+    return ctx.partitions.filter((part) => part && part.length);
+  }
   return ctx.partition && ctx.partition.length ? [ctx.partition] : [];
 }
 
-function complementOf(node) { return flatten({ type: 'COMPLEMENT', arg: node }); }
+/**
+ * All unordered pairs of the items.
+ * @param {Array<object>} items - items to pair up
+ * @returns {Array<Array<object>>} pairs [first, second]
+ */
+function allPairs(items) {
+  const pairs = [];
+  items.forEach((first, index) => {
+    items.slice(index + 1).forEach((second) => pairs.push([first, second]));
+  });
+  return pairs;
+}
 
-function makeSolver() {
-  const cache = new Map();
-  const cacheOrder = [];          // insertion order, so a failed attempt can be undone
-  const steps = [];
-  const missing = new Set();
-  const inProgress = new Set();   // keys being solved right now (cycle guard)
-  const explained = new Set();    // conditional facts already derived by complement
-  let cuts = 0;                   // how many times the cycle guard has fired
+/**
+ * Tells whether bit `index` of `mask` is set.
+ * @param {number} mask - bit mask
+ * @param {number} index - bit position
+ * @returns {boolean} true when the bit is 1
+ */
+function isBitSet(mask, index) {
+  return ((mask >> index) & 1) === 1;
+}
 
-  // A rule that may fail halfway (it solved some sub-problems, then found
-  // one it cannot) must not leave its half-finished steps or sub-results
-  // behind: the steps would read as dead ends, and a cached sub-result would
-  // stop the *next* attempt from showing the step that derives it.
-  const snapshot = () => ({ steps: steps.length, cache: cacheOrder.length });
-  function rollback(s) {
-    steps.length = s.steps;
-    while (cacheOrder.length > s.cache) cache.delete(cacheOrder.pop());
+/**
+ * The operands selected by a bit mask.
+ * @param {Array<object>} operands - nodes
+ * @param {number} mask - bit mask over the operands
+ * @returns {Array<object>} the selected operands
+ */
+function selectByMask(operands, mask) {
+  return operands.filter((_, index) => isBitSet(mask, index));
+}
+
+/**
+ * Sum of terms with the alternating signs of inclusion-exclusion.
+ * @param {Array<{size: number, value: number}>} terms - intersections by size
+ * @returns {number} signed sum
+ */
+function alternatingSum(terms) {
+  return terms.reduce((sum, term) => {
+    return sum + (term.size % 2 === 1 ? term.value : -term.value);
+  }, 0);
+}
+
+/**
+ * Joins the terms of inclusion-exclusion with their signs.
+ * @param {Array<{size: number}>} terms - terms sorted by size
+ * @param {Function} render - maps a term to its text
+ * @returns {string} text such as "a + b - c"
+ */
+function signedJoin(terms, render) {
+  return terms.map((term, index) => {
+    const sign = term.size % 2 === 1 ? '+' : '-';
+    return (index === 0 ? '' : ` ${sign} `) + render(term);
+  }).join('');
+}
+
+/**
+ * Memoised solver for one context. Create one per query, call solve().
+ */
+class RuleSolver {
+  constructor() {
+    this.ctx = null;
+    this.colorOf = null;
+    this.cache = new Map();
+    this.cacheOrder = [];
+    this.steps = [];
+    this.missing = new Set();
+    this.inProgress = new Set();
+    this.explained = new Set();
+    this.cycleCuts = 0;
+    this.hasConditionalFactsCache = null;
   }
-  const remember = (key, result) => {
-     cache.set(key, result);
-     cacheOrder.push(key);
-  };
 
-  // Wrap a sub-result's latex in parens when it's being subtracted or
-  // multiplied and its own display isn't already self-delimiting (a bare
-  // number, a single P(...) term, a product, or a \dfrac{}{}). Concatenating
-  // a leading "-" or "\cdot" in front of an unparenthesized "X + Y - Z"
-  // otherwise silently negates only the first term instead of the whole
-  // group -- e.g. turning "- (X - Y)" into the wrong "- X - Y" instead of
-  // "- X + Y".
-  function wrapIfCompound(sub) {
-    return sub.compound ? `\\left(${sub.latex}\\right)` : sub.latex;
+  /**
+   * Solves a node and returns its probability with the LaTeX of the answer.
+   * @param {object} rawNode - set-expression node
+   * @param {object} ctx - context: knownProb, independentGroups, mutexPairs,
+   *   partitions, and optionally the linear model as ctx.linear
+   * @param {Function|null} colorOf - maps an event name to a colour, or null
+   * @returns {{numeric: (number|null), latex: string, compound: boolean}} outcome
+   */
+  solve(rawNode, ctx, colorOf) {
+    this.ctx = ctx;
+    this.colorOf = colorOf;
+    return this.solveNode(flatten(rawNode));
   }
 
-  // Whether any conditional fact was given at all: when none was, searching
-  // every two-way split of a big intersection for one is pure wasted work.
-  let condSeen = null;
-  const hasCondFacts = ctx => {
-    if (!condSeen || condSeen.ctx !== ctx) condSeen = { ctx, any: [...ctx.knownProb.keys()].some(k => k.includes('|')) };
-    return condSeen.any;
-  };
+  probLatex(node) {
+    return toProbLatex(node, this.colorOf);
+  }
 
-  const condLatex = (x, g, colorOf) => `P\\left(${toLatex(x, colorOf)} \\mid ${toLatex(g, colorOf)}\\right)`;
+  condLatex(target, given) {
+    const targetText = toLatex(target, this.colorOf);
+    const givenText = toLatex(given, this.colorOf);
+    return `P\\left(${targetText} \\mid ${givenText}\\right)`;
+  }
 
-  // P(x | g) when it is a given fact, or follows from a given P(x' | g).
-  // Never recurses: it only reads what was stated.
-  function condValue(xNode, gNode, ctx) {
-    const x = flatten(xNode), g = flatten(gNode);
-    const kg = canonicalKey(g);
-    const direct = canonicalKey(x) + '|' + kg;
-    if (ctx.knownProb.has(direct)) return { numeric: ctx.knownProb.get(direct), via: 'direct' };
-    const xc = complementOf(x);
-    const viaKey = canonicalKey(xc) + '|' + kg;
-    if (ctx.knownProb.has(viaKey)) {
-      const from = ctx.knownProb.get(viaKey);
-      return { numeric: 1 - from, via: 'complement', from, complementNode: xc };
+  unsolved(node) {
+    return { numeric: null, latex: this.probLatex(node), compound: false };
+  }
+
+  pushStep(rule, eq) {
+    this.steps.push({ rule, eq });
+  }
+
+  checkpoint() {
+    return { stepCount: this.steps.length, cacheCount: this.cacheOrder.length };
+  }
+
+  /**
+   * Undoes everything done since a checkpoint: a rule that fails halfway must
+   * not leave dead-end steps, nor sub-results that would stop the next
+   * attempt from showing the step that derives them.
+   * @param {{stepCount: number, cacheCount: number}} point - from checkpoint()
+   * @returns {void}
+   */
+  rollback(point) {
+    this.steps.length = point.stepCount;
+    while (this.cacheOrder.length > point.cacheCount) {
+      this.cache.delete(this.cacheOrder.pop());
     }
-    return null;
   }
 
-  function explainCond(cv, xNode, gNode, colorOf) {
-    if (!cv || cv.via !== 'complement') return;
-    const id = canonicalKey(flatten(xNode)) + '|' + canonicalKey(flatten(gNode));
-    if (explained.has(id)) return;
-    explained.add(id);
-    steps.push({
-      rule: 'Phần bù của xác suất có điều kiện',
-      eq: `${condLatex(xNode, gNode, colorOf)} = 1 - ${condLatex(cv.complementNode, gNode, colorOf)} = 1 - ${fmtNum(cv.from)} = ${fmtNum(cv.numeric)}`,
-    });
+  remember(key, outcome) {
+    this.cache.set(key, outcome);
+    this.cacheOrder.push(key);
   }
 
-  function solve(rawNode, ctx, colorOf) {
+  /**
+   * Takes everything since a checkpoint out of the solver, to be put back
+   * with reattach() if it turns out to be needed after all.
+   * @param {{stepCount: number, cacheCount: number}} point - from checkpoint()
+   * @returns {{steps: Array, entries: Array}} the detached work
+   */
+  detach(point) {
+    const entries = this.cacheOrder
+      .slice(point.cacheCount)
+      .map((key) => [key, this.cache.get(key)]);
+    const steps = this.steps.slice(point.stepCount);
+    this.rollback(point);
+    return { steps, entries };
+  }
+
+  reattach(detached) {
+    this.steps.push(...detached.steps);
+    detached.entries.forEach(([key, outcome]) => this.remember(key, outcome));
+  }
+
+  hasConditionalFacts() {
+    if (this.hasConditionalFactsCache === null) {
+      const keys = [...this.ctx.knownProb.keys()];
+      this.hasConditionalFactsCache = keys.some(
+        (key) => key.includes(KEY_CONDITION_MARK),
+      );
+    }
+    return this.hasConditionalFactsCache;
+  }
+
+  /**
+   * The memoised entry point of the recursion, with a cycle guard.
+   * @param {object} rawNode - set-expression node
+   * @returns {object} outcome
+   */
+  solveNested(rawNode) {
     const node = flatten(rawNode);
     const key = canonicalKey(node);
-    if (cache.has(key)) return cache.get(key);
-    if (inProgress.has(key)) {
-      cuts++;
-      return { numeric: null, latex: toProbLatex(node, colorOf), compound: false };
+    if (this.cache.has(key)) {
+      return this.cache.get(key);
     }
-    inProgress.add(key);
-    const cutsBefore = cuts;
-    let result;
-    try { result = solveNode(node, key, ctx, colorOf); } finally { inProgress.delete(key); }
-    // An "unresolved" that was only reached because a cycle was cut may be
-    // perfectly resolvable by another route, so it is not remembered.
-    if (!(result.numeric == null && cuts !== cutsBefore)) remember(key, result);
-    return result;
+    if (this.inProgress.has(key)) {
+      this.cycleCuts += 1;
+      return this.unsolved(node);
+    }
+    this.inProgress.add(key);
+    const cutsBefore = this.cycleCuts;
+    let outcome;
+    try {
+      outcome = this.solveByRoutes(node, key);
+    } finally {
+      this.inProgress.delete(key);
+    }
+    // An unresolved outcome reached only because a cycle was cut may be
+    // resolvable by another route, so it is not remembered.
+    const reachedByCut = !isKnown(outcome) && this.cycleCuts !== cutsBefore;
+    if (!reachedByCut) {
+      this.remember(key, outcome);
+    }
+    return outcome;
   }
 
-  // ---- rules ---------------------------------------------------------
-  // Inclusion-exclusion for 3 or 4 sets as ONE formula, when every
-  // intersection can be found; the pairwise recursion below stays as the
-  // fallback for what cannot (and for 5+ sets, where the full formula would
-  // be unreadably long).
-  function tryFlatInclusionExclusion(node, ctx, colorOf) {
-    const k = node.args.length;
-    if (k < 3 || k > 4) return null;
-    const snap = snapshot();
+  /**
+   * Top-level solve: same as solveNested but answers from the cache first.
+   * @param {object} node - simplified node
+   * @returns {object} outcome
+   */
+  solveNode(node) {
+    return this.solveNested(node);
+  }
+
+  /**
+   * P(E | F) when stated, or implied by a stated P(not E | F). Only reads
+   * what was given, never recurses, so any rule may call it safely.
+   * @param {object} targetNode - the event E
+   * @param {object} givenNode - the condition F
+   * @returns {object|null} value with how it was found, or null
+   */
+  conditionalValue(targetNode, givenNode) {
+    const known = this.ctx.knownProb;
+    const target = flatten(targetNode);
+    const given = flatten(givenNode);
+    const givenKey = canonicalKey(given);
+    const directKey = `${canonicalKey(target)}${KEY_CONDITION_MARK}${givenKey}`;
+    if (known.has(directKey)) {
+      return { numeric: known.get(directKey), via: 'direct' };
+    }
+    const complement = complementOf(target);
+    const viaKey = `${canonicalKey(complement)}${KEY_CONDITION_MARK}${givenKey}`;
+    if (!known.has(viaKey)) {
+      return null;
+    }
+    const from = known.get(viaKey);
+    return { numeric: 1 - from, via: 'complement', from, complementNode: complement };
+  }
+
+  /**
+   * States, once, that a conditional probability came from its complement.
+   * @param {object|null} value - from conditionalValue
+   * @param {object} targetNode - the event E
+   * @param {object} givenNode - the condition F
+   * @returns {void}
+   */
+  explainConditional(value, targetNode, givenNode) {
+    if (!value || value.via !== 'complement') {
+      return;
+    }
+    const id = canonicalKey(flatten(targetNode))
+      + KEY_CONDITION_MARK + canonicalKey(flatten(givenNode));
+    if (this.explained.has(id)) {
+      return;
+    }
+    this.explained.add(id);
+    const from = this.condLatex(value.complementNode, givenNode);
+    const own = this.condLatex(targetNode, givenNode);
+    this.pushStep(
+      RULE.complementOfConditional,
+      `${own} = 1 - ${from} = 1 - ${fmtNum(value.from)} = ${fmtNum(value.numeric)}`,
+    );
+  }
+
+  directOutcome(node, key) {
+    if (node.type === 'EMPTY') {
+      return solved(0);
+    }
+    if (node.type === 'UNIVERSE') {
+      return solved(1);
+    }
+    if (this.ctx.knownProb.has(key)) {
+      return solved(this.ctx.knownProb.get(key));
+    }
+    return null;
+  }
+
+  /**
+   * Tries every route to a node's probability, in order of preference.
+   * @param {object} node - simplified node
+   * @param {string} key - canonical key of the node
+   * @returns {object} outcome, unresolved when no route closes the node
+   */
+  solveByRoutes(node, key) {
+    const direct = this.directOutcome(node, key);
+    if (direct) {
+      return direct;
+    }
+    const attemptStart = this.checkpoint();
+    const structural = this.solveByStructure(node);
+    if (structural && isKnown(structural)) {
+      return structural;
+    }
+    const alternative = this.solveByAlternatives(node, key, attemptStart);
+    if (alternative) {
+      return alternative;
+    }
+    if (structural) {
+      return structural;
+    }
+    if (node.type === 'ATOM') {
+      this.missing.add(node.name);
+    }
+    return this.unsolved(node);
+  }
+
+  /**
+   * The direct attempt left the node open. Set its steps aside, try the other
+   * routes from a clean slate, and put the attempt back only if none of them
+   * closes the node: an inclusion-exclusion step that went nowhere must not
+   * stay in the solution next to the rule that actually settled it.
+   * @param {object} node - simplified node
+   * @param {string} key - canonical key of the node
+   * @param {{stepCount: number, cacheCount: number}} attemptStart - checkpoint
+   * @returns {object|null} outcome of the alternative route, or null
+   */
+  solveByAlternatives(node, key, attemptStart) {
+    const detached = this.detach(attemptStart);
+    const alternative = this.tryReverseComplement(node)
+      || this.tryIndependentInverse(node)
+      || this.tryPartitionCompletion(node)
+      || this.tryTotalProbability(node, key)
+      || this.tryLinear(node);
+    if (!alternative) {
+      this.reattach(detached);
+    }
+    return alternative;
+  }
+
+  solveByStructure(node) {
+    switch (node.type) {
+      case 'COMPLEMENT':
+        return this.solveComplement(node);
+      case 'UNION':
+        return node.args.length >= 2 ? this.solveUnion(node) : null;
+      case 'INTERSECT':
+        return node.args.length >= 2 ? this.solveIntersection(node) : null;
+      case 'COND':
+        return this.solveConditional(node);
+      default:
+        return null;
+    }
+  }
+
+  solveComplement(node) {
+    const inner = this.solveNested(node.arg);
+    const known = isKnown(inner);
+    const numeric = known ? 1 - inner.numeric : null;
+    const latex = known ? fmtNum(numeric) : `1 - ${wrapIfCompound(inner)}`;
+    const tail = known ? ` = 1 - ${fmtNum(inner.numeric)} = ${fmtNum(numeric)}` : '';
+    this.pushStep(
+      RULE.complement,
+      `${this.probLatex(node)} = 1 - ${this.probLatex(node.arg)}${tail}`,
+    );
+    return { numeric, latex, compound: !known };
+  }
+
+  solveUnion(node) {
+    return this.tryFlatInclusionExclusion(node) || this.solvePairwiseUnion(node);
+  }
+
+  /**
+   * One formula for the union of 3 or 4 sets when every intersection can be
+   * found; larger unions keep the pairwise recursion (the full formula would
+   * be unreadably long).
+   * @param {object} node - UNION node
+   * @returns {object|null} outcome, or null when some intersection is unknown
+   */
+  tryFlatInclusionExclusion(node) {
+    const count = node.args.length;
+    if (count < FLAT_FORMULA_MIN_SETS || count > FLAT_FORMULA_MAX_SETS) {
+      return null;
+    }
+    const point = this.checkpoint();
+    const terms = this.collectIntersectionTerms(node.args);
+    if (terms === null) {
+      this.rollback(point);
+      return null;
+    }
+    terms.sort((first, second) => first.size - second.size);
+    const numeric = alternatingSum(terms);
+    const symbolic = signedJoin(terms, (term) => this.probLatex(term.node));
+    const numbers = signedJoin(terms, (term) => fmtNum(term.value));
+    const eq = `\\begin{aligned}${this.probLatex(node)} &= ${symbolic} \\\\`
+      + ` &= ${numbers} \\\\ &= ${fmtNum(numeric)}\\end{aligned}`;
+    this.pushStep(RULE.inclusionExclusion, eq);
+    return solved(numeric);
+  }
+
+  collectIntersectionTerms(operands) {
     const terms = [];
-    for (let mask = 1; mask < (1 << k); mask++) {
-      const sub = node.args.filter((_, i) => (mask >> i) & 1);
-      const subNode = sub.length === 1 ? sub[0] : flatten({ type: 'INTERSECT', args: sub });
-      const r = solve(subNode, ctx, colorOf);
-      if (r.numeric == null) {
-         rollback(snap);
-         return null;
+    const subsetCount = 2 ** operands.length;
+    for (let mask = 1; mask < subsetCount; mask += 1) {
+      const subset = selectByMask(operands, mask);
+      const subsetNode = intersectionOf(subset);
+      const outcome = this.solveNested(subsetNode);
+      if (!isKnown(outcome)) {
+        return null;
       }
-      terms.push({ size: sub.length, node: subNode, value: r.numeric });
+      terms.push({ size: subset.length, node: subsetNode, value: outcome.numeric });
     }
-    terms.sort((a, b) => a.size - b.size);
-    const sign = t => (t.size % 2 ? '+' : '-');
-    const numeric = terms.reduce((s, t) => s + (t.size % 2 ? t.value : -t.value), 0);
-    const sym = terms.map((t, i) => (i === 0 ? '' : ` ${sign(t)} `) + toProbLatex(t.node, colorOf)).join('');
-    const num = terms.map((t, i) => (i === 0 ? '' : ` ${sign(t)} `) + fmtNum(t.value)).join('');
-    steps.push({
-      rule: 'Nguyên lý bù trừ (Inclusion–Exclusion)',
-      eq: `\\begin{aligned}${toProbLatex(node, colorOf)} &= ${sym} \\\\ &= ${num} \\\\ &= ${fmtNum(numeric)}\\end{aligned}`,
+    return terms;
+  }
+
+  solvePairwiseUnion(node) {
+    const [first, ...rest] = node.args;
+    const remainder = unionOf(rest);
+    const overlap = distributeIntersect(first, remainder);
+    this.pushStep(
+      RULE.inclusionExclusion,
+      `${this.probLatex(node)} = ${this.probLatex(first)} + ${this.probLatex(remainder)}`
+        + ` - ${this.probLatex(overlap)}`,
+    );
+    const firstOutcome = this.solveNested(first);
+    const remainderOutcome = this.solveNested(remainder);
+    const overlapOutcome = this.solveNested(overlap);
+    const outcomes = [firstOutcome, remainderOutcome, overlapOutcome];
+    const allKnown = outcomes.every(isKnown);
+    const numeric = allKnown
+      ? firstOutcome.numeric + remainderOutcome.numeric - overlapOutcome.numeric
+      : null;
+    const latex = allKnown
+      ? fmtNum(numeric)
+      : `${firstOutcome.latex} + ${remainderOutcome.latex}`
+        + ` - ${wrapIfCompound(overlapOutcome)}`;
+    return { numeric, latex, compound: !allKnown };
+  }
+
+  solveIntersection(node) {
+    const exclusivePair = this.findExclusivePair(node.args);
+    if (exclusivePair) {
+      return this.solveByExclusion(node, exclusivePair);
+    }
+    const keys = node.args.map(canonicalKey);
+    if (inSameIndependentGroup(keys, this.ctx)) {
+      return this.solveByIndependence(node);
+    }
+    const unionIndex = node.args.findIndex((operand) => operand.type === 'UNION');
+    if (unionIndex !== -1) {
+      return this.solveByDistribution(node, unionIndex);
+    }
+    return this.solveBySplitOrDifference(node);
+  }
+
+  findExclusivePair(operands) {
+    const pairs = allPairs(operands);
+    return pairs.find(([first, second]) => {
+      const pair = pairKey(canonicalKey(first), canonicalKey(second));
+      return this.ctx.mutexPairs.has(pair);
+    }) || null;
+  }
+
+  solveByExclusion(node, exclusivePair) {
+    const pairNode = { type: 'INTERSECT', args: exclusivePair };
+    this.pushStep(
+      RULE.exclusive,
+      `${this.probLatex(pairNode)} = 0 \\Rightarrow ${this.probLatex(node)} = 0`,
+    );
+    return solved(0);
+  }
+
+  solveByIndependence(node) {
+    const factors = node.args.map((operand) => this.solveNested(operand));
+    const allKnown = factors.every(isKnown);
+    const numeric = allKnown
+      ? factors.reduce((product, factor) => product * factor.numeric, 1)
+      : null;
+    const symbolic = node.args.map((operand) => this.probLatex(operand)).join(' \\cdot ');
+    const numbers = factors.map((factor) => fmtNum(factor.numeric)).join(' \\cdot ');
+    const tail = allKnown ? ` = ${numbers} = ${fmtNum(numeric)}` : '';
+    this.pushStep(RULE.independent, `${this.probLatex(node)} = ${symbolic}${tail}`);
+    return { numeric, latex: allKnown ? fmtNum(numeric) : symbolic, compound: false };
+  }
+
+  solveByDistribution(node, unionIndex) {
+    const unionOperand = node.args[unionIndex];
+    const others = node.args.filter((_, index) => index !== unionIndex);
+    const distributed = flatten({
+      type: 'UNION',
+      args: unionOperand.args.map(
+        (part) => flatten({ type: 'INTERSECT', args: [...others, part] }),
+      ),
     });
-    return { numeric, latex: fmtNum(numeric), compound: false };
+    this.pushStep(
+      RULE.distribution,
+      `${this.probLatex(node)} = ${this.probLatex(distributed)}`,
+    );
+    return this.solveNested(distributed);
   }
 
-  // P(E|F) = 1 - P(Ē|F)
-  function tryComplementCond(node, ctx, colorOf) {
-    const cv = condValue(node.arg, node.given, ctx);
-    if (!cv || cv.via !== 'complement') return null;
-    explainCond(cv, node.arg, node.given, colorOf);
-    return { numeric: cv.numeric, latex: fmtNum(cv.numeric), compound: false };
+  /**
+   * Looks for a two-way split of the operands G1, G2 with a stated P(G2 | G1)
+   * or P(G1 | G2). A stated conditional is preferred to one that is only the
+   * complement of the needed one.
+   * @param {Array<object>} operands - operands of an intersection
+   * @returns {object|null} {given, target, value} or null
+   */
+  findConditionalSplit(operands) {
+    if (!this.hasConditionalFacts() || operands.length > MAX_SPLIT_FACTORS) {
+      return null;
+    }
+    return this.searchSplit(operands, false) || this.searchSplit(operands, true);
   }
 
-  // P(X) = 1 - P(X') when the complement is a given fact
-  function tryReverseComplement(node, ctx, colorOf) {
-    if (node.type === 'COMPLEMENT' || node.type === 'COND') return null;
-    const c = complementOf(node);
-    const ck = canonicalKey(c);
-    if (!ctx.knownProb.has(ck)) return null;
-    const v = ctx.knownProb.get(ck), numeric = 1 - v;
-    steps.push({ rule: 'Quy tắc phần bù', eq: `${toProbLatex(node, colorOf)} = 1 - ${toProbLatex(c, colorOf)} = 1 - ${fmtNum(v)} = ${fmtNum(numeric)}` });
-    return { numeric, latex: fmtNum(numeric), compound: false };
-  }
-
-  // The last member of a declared partition is whatever the others leave out
-  function tryPartitionCompletion(node, ctx, colorOf) {
-    if (node.type !== 'ATOM') return null;
-    for (const part of partitionsOf(ctx)) {
-      if (!part.includes(node.name) || part.length < 2) continue;
-      const snap = snapshot();
-      const others = part.filter(n => n !== node.name).map(n => ({ n, node: { type: 'ATOM', name: n } }));
-      const solved = others.map(o => solve(o.node, ctx, colorOf));
-      if (solved.every(s => s.numeric != null)) {
-        const numeric = 1 - solved.reduce((s, r) => s + r.numeric, 0);
-        steps.push({
-          rule: 'Phân hoạch phủ kín không gian mẫu',
-          eq: `${toProbLatex(node, colorOf)} = 1 - ${others.map(o => toProbLatex(o.node, colorOf)).join(' - ')} = 1 - ${solved.map(s => fmtNum(s.numeric)).join(' - ')} = ${fmtNum(numeric)}`,
-        });
-        return { numeric, latex: fmtNum(numeric), compound: false };
+  searchSplit(operands, allowComplement) {
+    const full = 2 ** operands.length - 1;
+    for (let mask = 1; mask < full; mask += 1) {
+      const rest = full ^ mask;
+      if (mask > rest) {
+        continue;
       }
-      rollback(snap);
+      const found = this.splitAt(operands, mask, rest, allowComplement);
+      if (found) {
+        return found;
+      }
     }
     return null;
   }
 
-  // P(X) = sum P(X|Bj) P(Bj) over a declared partition, or over {G, Ḡ} for a
-  // conditioning event G whose two conditionals are both known.
-  function tryTotalProbability(node, key, ctx, colorOf) {
-    const render = (rule, parts) => {
-      const numeric = parts.reduce((s, t) => s + t.cond * t.p, 0);
-      const sym = parts.map(t => `${condLatex(node, t.node, colorOf)}${toProbLatex(t.node, colorOf)}`).join(' + ');
-      const prod = parts.map(t => `${fmtNum(t.cond)} \\cdot ${fmtNum(t.p)}`).join(' + ');
-      const vals = parts.map(t => fmtNum(t.cond * t.p)).join(' + ');
-      steps.push({ rule, eq: `\\begin{aligned}${toProbLatex(node, colorOf)} &= ${sym} \\\\ &= ${prod} \\\\ &= ${vals} = ${fmtNum(numeric)}\\end{aligned}` });
-      return { numeric, latex: fmtNum(numeric), compound: false };
-    };
-    const attempt = (nodes, rule) => {
-      const snap = snapshot();
-      const parts = [];
-      for (const g of nodes) {
-        const cv = condValue(node, g, ctx);
-        if (!cv) { rollback(snap); return null; }
-        const p = solve(g, ctx, colorOf);
-        if (p.numeric == null) {
-           rollback(snap);
-           return null;
-        }
-        explainCond(cv, node, g, colorOf);
-        parts.push({ node: g, cond: cv.numeric, p: p.numeric });
-      }
-      return render(rule, parts);
-    };
-
-    for (const part of partitionsOf(ctx)) {
-      if (part.includes(key)) continue;     // a member is not expanded over its own partition
-      const r = attempt(part.map(n => ({ type: 'ATOM', name: n })), 'Công thức xác suất toàn phần');
-      if (r) return r;
+  splitAt(operands, mask, rest, allowComplement) {
+    const firstNode = intersectionOf(selectByMask(operands, mask));
+    const secondNode = intersectionOf(selectByMask(operands, rest));
+    const forward = this.conditionalValue(secondNode, firstNode);
+    const backward = this.conditionalValue(firstNode, secondNode);
+    const usable = (value) => value && (allowComplement || value.via === 'direct');
+    if (usable(forward)) {
+      return { given: firstNode, target: secondNode, value: forward };
     }
+    if (usable(backward)) {
+      return { given: secondNode, target: firstNode, value: backward };
+    }
+    return null;
+  }
 
-    // implicit partition {G, Ḡ}: any event and its complement
-    const ownKeys = new Set([key, canonicalKey(complementOf(node))]);
+  solveBySplitOrDifference(node) {
+    const negatives = node.args.filter((operand) => operand.type === 'COMPLEMENT');
+    const positives = node.args.filter((operand) => operand.type !== 'COMPLEMENT');
+    const split = this.findConditionalSplit(node.args);
+    if (split) {
+      const outcome = this.solveBySplit(node, split, negatives.length > 0);
+      if (outcome) {
+        return outcome;
+      }
+    }
+    if (negatives.length === 0) {
+      return null;
+    }
+    const removed = negatives.map((operand) => operand.arg);
+    return this.solveByDifference(node, positives, removed);
+  }
+
+  solveBySplit(node, split, hasNegatives) {
+    const point = this.checkpoint();
+    this.explainConditional(split.value, split.target, split.given);
+    const givenOutcome = this.solveNested(split.given);
+    if (!isKnown(givenOutcome) && hasNegatives) {
+      this.rollback(point);
+      return null;
+    }
+    const known = isKnown(givenOutcome);
+    const conditional = split.value.numeric;
+    const numeric = known ? conditional * givenOutcome.numeric : null;
+    const head = `${this.probLatex(node)} = ${this.condLatex(split.target, split.given)}`
+      + ` \\cdot ${this.probLatex(split.given)}`;
+    const tail = known
+      ? ` = ${fmtNum(conditional)} \\cdot ${fmtNum(givenOutcome.numeric)} = ${fmtNum(numeric)}`
+      : '';
+    this.pushStep(RULE.conditionalDefinition, head + tail);
+    const latex = known
+      ? fmtNum(numeric)
+      : `${fmtNum(conditional)} \\cdot ${wrapIfCompound(givenOutcome)}`;
+    return { numeric, latex, compound: false };
+  }
+
+  solveByDifference(node, positives, removedNodes) {
+    const base = intersectionOf(positives);
+    const removed = unionOf(removedNodes);
+    const overlap = flatten({ type: 'INTERSECT', args: [base, removed] });
+    this.pushStep(
+      RULE.difference,
+      `${this.probLatex(node)} = ${this.probLatex(base)} - ${this.probLatex(overlap)}`,
+    );
+    const baseOutcome = this.solveNested(base);
+    const overlapOutcome = this.solveNested(overlap);
+    const known = isKnown(baseOutcome) && isKnown(overlapOutcome);
+    const numeric = known ? baseOutcome.numeric - overlapOutcome.numeric : null;
+    const latex = known
+      ? fmtNum(numeric)
+      : `${baseOutcome.latex} - ${wrapIfCompound(overlapOutcome)}`;
+    return { numeric, latex, compound: !known };
+  }
+
+  solveConditional(node) {
+    return this.tryComplementConditional(node)
+      || this.tryBayes(node)
+      || this.solveByConditionalDefinition(node);
+  }
+
+  tryComplementConditional(node) {
+    const value = this.conditionalValue(node.arg, node.given);
+    if (!value || value.via !== 'complement') {
+      return null;
+    }
+    this.explainConditional(value, node.arg, node.given);
+    return solved(value.numeric);
+  }
+
+  solveByConditionalDefinition(node) {
+    const overlap = flatten({ type: 'INTERSECT', args: [node.arg, node.given] });
+    const numerator = this.solveNested(overlap);
+    const denominator = this.solveNested(node.given);
+    const usable = isKnown(numerator) && isKnown(denominator)
+      && denominator.numeric !== 0;
+    const numeric = usable ? numerator.numeric / denominator.numeric : null;
+    const head = `${this.condLatex(node.arg, node.given)} = `
+      + `\\dfrac{${this.probLatex(overlap)}}{${this.probLatex(node.given)}}`;
+    const tail = usable
+      ? ` = \\dfrac{${fmtNum(numerator.numeric)}}{${fmtNum(denominator.numeric)}}`
+        + ` = ${fmtNum(numeric)}`
+      : '';
+    this.pushStep(RULE.conditionalDefinition, head + tail);
+    // a fraction bar already delimits numerator and denominator
+    const latex = usable
+      ? fmtNum(numeric)
+      : `\\dfrac{${numerator.latex}}{${denominator.latex}}`;
+    return { numeric, latex, compound: false };
+  }
+
+  /**
+   * P(X) = 1 - P(not X) when the complement is a stated fact.
+   * @param {object} node - simplified node
+   * @returns {object|null} outcome, or null
+   */
+  tryReverseComplement(node) {
+    if (node.type === 'COMPLEMENT' || node.type === 'COND') {
+      return null;
+    }
+    const complement = complementOf(node);
+    const complementKey = canonicalKey(complement);
+    if (!this.ctx.knownProb.has(complementKey)) {
+      return null;
+    }
+    const stated = this.ctx.knownProb.get(complementKey);
+    const numeric = 1 - stated;
+    this.pushStep(
+      RULE.complement,
+      `${this.probLatex(node)} = 1 - ${this.probLatex(complement)}`
+        + ` = 1 - ${fmtNum(stated)} = ${fmtNum(numeric)}`,
+    );
+    return solved(numeric);
+  }
+
+  nodeFromKey(key) {
+    try {
+      return flatten(parseCanonicalKey(key));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Independent X and Y with Y known and either P(X and Y) or P(X or Y)
+   * stated: solve for P(X).
+   * @param {object} node - an ATOM node
+   * @returns {object|null} outcome, or null
+   */
+  tryIndependentInverse(node) {
+    if (node.type !== 'ATOM') {
+      return null;
+    }
+    const ownKey = canonicalKey(node);
+    for (const group of this.ctx.independentGroups) {
+      const found = group.has(ownKey) ? this.inverseWithGroup(node, ownKey, group) : null;
+      if (found) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  inverseWithGroup(node, ownKey, group) {
+    for (const partnerKey of group) {
+      const isOwn = partnerKey === ownKey;
+      const found = isOwn ? null : this.inverseWithPartner(node, partnerKey);
+      if (found) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  inverseWithPartner(node, partnerKey) {
+    const partner = this.nodeFromKey(partnerKey);
+    if (!partner) {
+      return null;
+    }
+    const intersection = flatten({ type: 'INTERSECT', args: [node, partner] });
+    const union = flatten({ type: 'UNION', args: [node, partner] });
+    const known = this.ctx.knownProb;
+    const hasIntersection = known.has(canonicalKey(intersection));
+    if (!hasIntersection && !known.has(canonicalKey(union))) {
+      return null;
+    }
+    const point = this.checkpoint();
+    const partnerOutcome = this.solveNested(partner);
+    const outcome = isKnown(partnerOutcome)
+      ? this.solveFromPartner(node, partner, partnerOutcome.numeric, hasIntersection)
+      : null;
+    if (!outcome) {
+      this.rollback(point);
+    }
+    return outcome;
+  }
+
+  solveFromPartner(node, partner, partnerProbability, hasIntersection) {
+    const own = this.probLatex(node);
+    const other = this.probLatex(partner);
+    if (hasIntersection) {
+      const joint = flatten({ type: 'INTERSECT', args: [node, partner] });
+      return this.inverseFromIntersection(own, other, joint, partnerProbability);
+    }
+    const joint = flatten({ type: 'UNION', args: [node, partner] });
+    return this.inverseFromUnion(own, other, joint, partnerProbability);
+  }
+
+  inverseFromIntersection(own, other, joint, partnerProbability) {
+    if (partnerProbability === 0) {
+      return null;
+    }
+    const stated = this.ctx.knownProb.get(canonicalKey(joint));
+    const numeric = stated / partnerProbability;
+    const jointLatex = this.probLatex(joint);
+    this.pushStep(
+      RULE.independentInverse,
+      `\\begin{aligned}${jointLatex} &= ${own}${other} \\\\`
+        + ` \\Rightarrow ${own} &= \\dfrac{${jointLatex}}{${other}}`
+        + ` = \\dfrac{${fmtNum(stated)}}{${fmtNum(partnerProbability)}}`
+        + ` = ${fmtNum(numeric)}\\end{aligned}`,
+    );
+    return solved(numeric);
+  }
+
+  inverseFromUnion(own, other, joint, partnerProbability) {
+    if (partnerProbability === 1) {
+      return null;
+    }
+    const stated = this.ctx.knownProb.get(canonicalKey(joint));
+    const numeric = (stated - partnerProbability) / (1 - partnerProbability);
+    const jointLatex = this.probLatex(joint);
+    this.pushStep(
+      RULE.independentInverse,
+      `\\begin{aligned}${jointLatex} &= ${own} + ${other} - ${own}${other} \\\\`
+        + ` \\Rightarrow ${own} &= \\dfrac{${jointLatex} - ${other}}{1 - ${other}}`
+        + ` = \\dfrac{${fmtNum(stated)} - ${fmtNum(partnerProbability)}}`
+        + `{1 - ${fmtNum(partnerProbability)}} = ${fmtNum(numeric)}\\end{aligned}`,
+    );
+    return solved(numeric);
+  }
+
+  /**
+   * The last member of a declared partition is whatever the others leave out.
+   * @param {object} node - an ATOM node
+   * @returns {object|null} outcome, or null
+   */
+  tryPartitionCompletion(node) {
+    if (node.type !== 'ATOM') {
+      return null;
+    }
+    for (const part of partitionsOf(this.ctx)) {
+      const found = this.completePartition(node, part);
+      if (found) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  completePartition(node, part) {
+    if (!part.includes(node.name) || part.length < 2) {
+      return null;
+    }
+    const point = this.checkpoint();
+    const others = part.filter((name) => name !== node.name).map(atomNode);
+    const outcomes = others.map((other) => this.solveNested(other));
+    if (!outcomes.every(isKnown)) {
+      this.rollback(point);
+      return null;
+    }
+    const numeric = 1 - outcomes.reduce((sum, outcome) => sum + outcome.numeric, 0);
+    const symbolic = others.map((other) => this.probLatex(other)).join(' - ');
+    const numbers = outcomes.map((outcome) => fmtNum(outcome.numeric)).join(' - ');
+    this.pushStep(
+      RULE.partitionCompletion,
+      `${this.probLatex(node)} = 1 - ${symbolic} = 1 - ${numbers} = ${fmtNum(numeric)}`,
+    );
+    return solved(numeric);
+  }
+
+  /**
+   * P(X) as a sum of P(X | Bj) P(Bj) over a declared partition, or over
+   * {G, not G} for a condition G whose two conditionals are both known.
+   * @param {object} node - simplified node
+   * @param {string} key - canonical key of the node
+   * @returns {object|null} outcome, or null
+   */
+  tryTotalProbability(node, key) {
+    return this.totalOverDeclaredPartitions(node, key)
+      || this.totalOverComplementPairs(node, key);
+  }
+
+  totalOverDeclaredPartitions(node, key) {
+    for (const part of partitionsOf(this.ctx)) {
+      const members = part.includes(key) ? null : part.map(atomNode);
+      const found = members
+        && this.attemptTotalProbability(node, members, RULE.totalProbability);
+      if (found) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  conditionKeysFor(ownKeys) {
     const givens = new Set();
-    for (const k of ctx.knownProb.keys()) {
-      const i = k.indexOf('|');
-      if (i > 0 && ownKeys.has(k.slice(0, i))) givens.add(k.slice(i + 1));
+    for (const factKey of this.ctx.knownProb.keys()) {
+      const bar = factKey.indexOf(KEY_CONDITION_MARK);
+      if (bar > 0 && ownKeys.has(factKey.slice(0, bar))) {
+        givens.add(factKey.slice(bar + 1));
+      }
     }
-    const seen = new Set();
-    for (const gk of givens) {
-      let g;
-      try { g = flatten(parseCanonicalKey(gk)); } catch (e) { continue; }
-      const gc = complementOf(g);
-      const pairId = [canonicalKey(g), canonicalKey(gc)].sort().join('#');
-      if (seen.has(pairId) || ownKeys.has(canonicalKey(g))) continue;
-      seen.add(pairId);
-      const r = attempt([g, gc], 'Công thức xác suất toàn phần (phân hoạch {E, Ē})');
-      if (r) return r;
-    }
-    return null;
+    return givens;
   }
 
-  // Independent X and Y, one of them known, and either P(X∩Y) or P(X∪Y) given:
-  // solve for the other one. P(X∩Y) = P(X)P(Y) gives P(X) = P(X∩Y)/P(Y);
-  // P(X∪Y) = P(X) + P(Y) - P(X)P(Y) gives P(X) = (P(X∪Y) - P(Y)) / (1 - P(Y)).
-  function tryIndependentInverse(node, ctx, colorOf) {
-    if (node.type !== 'ATOM') return null;
-    for (const grp of ctx.independentGroups) {
-      if (!grp.has(canonicalKey(node))) continue;
-      for (const yk of grp) {
-        if (yk === canonicalKey(node)) continue;
-        let y;
-        try { y = flatten(parseCanonicalKey(yk)); } catch (e) { continue; }
-        const inter = flatten({ type: 'INTERSECT', args: [node, y] });
-        const union = flatten({ type: 'UNION', args: [node, y] });
-        const known = ctx.knownProb.has(canonicalKey(inter)) ? 'inter' : (ctx.knownProb.has(canonicalKey(union)) ? 'union' : null);
-        if (!known) continue;
-        const snap = snapshot();
-        const py = solve(y, ctx, colorOf);
-        if (py.numeric == null) {
-           rollback(snap);
-           continue;
-        }
-        const fact = ctx.knownProb.get(canonicalKey(known === 'inter' ? inter : union));
-        const X = toProbLatex(node, colorOf), Y = toProbLatex(y, colorOf);
-        if (known === 'inter') {
-          if (py.numeric === 0) {
-             rollback(snap);
-             continue;
-          }
-          const numeric = fact / py.numeric;
-          steps.push({ rule: 'Độc lập (suy ngược)', eq: `\\begin{aligned}${toProbLatex(inter, colorOf)} &= ${X}${Y} \\\\ \\Rightarrow ${X} &= \\dfrac{${toProbLatex(inter, colorOf)}}{${Y}} = \\dfrac{${fmtNum(fact)}}{${fmtNum(py.numeric)}} = ${fmtNum(numeric)}\\end{aligned}` });
-          return { numeric, latex: fmtNum(numeric), compound: false };
-        }
-        if (py.numeric === 1) {
-           rollback(snap);
-           continue;
-        }
-        const numeric = (fact - py.numeric) / (1 - py.numeric);
-        steps.push({ rule: 'Độc lập (suy ngược)', eq: `\\begin{aligned}${toProbLatex(union, colorOf)} &= ${X} + ${Y} - ${X}${Y} \\\\ \\Rightarrow ${X} &= \\dfrac{${toProbLatex(union, colorOf)} - ${Y}}{1 - ${Y}} = \\dfrac{${fmtNum(fact)} - ${fmtNum(py.numeric)}}{1 - ${fmtNum(py.numeric)}} = ${fmtNum(numeric)}\\end{aligned}` });
-        return { numeric, latex: fmtNum(numeric), compound: false };
+  totalOverComplementPairs(node, key) {
+    const ownKeys = new Set([key, canonicalKey(complementOf(node))]);
+    const tried = new Set();
+    for (const givenKey of this.conditionKeysFor(ownKeys)) {
+      const given = this.nodeFromKey(givenKey);
+      const found = given ? this.totalOverPair(node, given, ownKeys, tried) : null;
+      if (found) {
+        return found;
       }
     }
     return null;
   }
 
-  // P(E|A): Bayes over a declared partition containing E, else over {E, Ē}
-  function tryBayes(node, ctx, colorOf) {
-    const { arg, given } = node;
-    const argKey = canonicalKey(arg), givenKey = canonicalKey(given);
+  totalOverPair(node, given, ownKeys, tried) {
+    const complement = complementOf(given);
+    const pairId = [canonicalKey(given), canonicalKey(complement)].sort().join('#');
+    if (tried.has(pairId) || ownKeys.has(canonicalKey(given))) {
+      return null;
+    }
+    tried.add(pairId);
+    const members = [given, complement];
+    return this.attemptTotalProbability(node, members, RULE.totalProbabilityPair);
+  }
+
+  attemptTotalProbability(node, givenNodes, rule) {
+    const point = this.checkpoint();
+    const terms = [];
+    for (const given of givenNodes) {
+      const term = this.totalProbabilityTerm(node, given);
+      if (term === null) {
+        this.rollback(point);
+        return null;
+      }
+      terms.push(term);
+    }
+    return this.renderTotalProbability(node, rule, terms);
+  }
+
+  totalProbabilityTerm(node, given) {
+    const conditional = this.conditionalValue(node, given);
+    if (!conditional) {
+      return null;
+    }
+    const weight = this.solveNested(given);
+    if (!isKnown(weight)) {
+      return null;
+    }
+    this.explainConditional(conditional, node, given);
+    return { node: given, cond: conditional.numeric, p: weight.numeric };
+  }
+
+  renderTotalProbability(node, rule, terms) {
+    const numeric = terms.reduce((sum, term) => sum + term.cond * term.p, 0);
+    const symbolic = terms
+      .map((term) => this.condLatex(node, term.node) + this.probLatex(term.node))
+      .join(' + ');
+    const products = terms
+      .map((term) => `${fmtNum(term.cond)} \\cdot ${fmtNum(term.p)}`)
+      .join(' + ');
+    const values = terms.map((term) => fmtNum(term.cond * term.p)).join(' + ');
+    this.pushStep(
+      rule,
+      `\\begin{aligned}${this.probLatex(node)} &= ${symbolic} \\\\`
+        + ` &= ${products} \\\\ &= ${values} = ${fmtNum(numeric)}\\end{aligned}`,
+    );
+    return solved(numeric);
+  }
+
+  /**
+   * P(E | F) by Bayes over a declared partition holding E, else over {E, not E}.
+   * @param {object} node - COND node
+   * @returns {object|null} outcome, or null
+   */
+  tryBayes(node) {
+    for (const candidate of this.bayesCandidates(node.arg, node.given)) {
+      const found = this.attemptBayes(node, candidate);
+      if (found) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  bayesCandidates(arg, given) {
+    const argKey = canonicalKey(arg);
+    const givenKey = canonicalKey(given);
     const candidates = [];
-    for (const part of partitionsOf(ctx)) {
-      if (part.includes(argKey) && !part.includes(givenKey)) {
-        candidates.push({ nodes: part.map(n => ({ type: 'ATOM', name: n })), rule: 'Định lý Bayes', declared: true });
-        break;
-      }
-    }
-    candidates.push({ nodes: [arg, complementOf(arg)], rule: 'Định lý Bayes (phân hoạch {E, Ē})', declared: false });
-
-    for (const cand of candidates) {
-      const snap = snapshot();
-      const terms = [];
-      let ok = true;
-      for (const n of cand.nodes) {
-        let cond;
-        const cv = condValue(given, n, ctx);
-        if (cv) { explainCond(cv, given, n, colorOf); cond = cv.numeric; }
-        else if (cand.declared) cond = solve({ type: 'COND', arg: given, given: n }, ctx, colorOf).numeric;
-        else cond = null;
-        const p = solve(n, ctx, colorOf).numeric;
-        if (cond == null || p == null) { ok = false; break; }
-        terms.push({ node: n, cond, p, product: cond * p });
-      }
-      const idx = cand.nodes.findIndex(n => canonicalKey(n) === argKey);
-      const denom = ok ? terms.reduce((s, t) => s + t.product, 0) : 0;
-      if (!ok || idx < 0 || denom === 0) { rollback(snap); continue; }
-      const target = terms[idx];
-      const numeric = target.product / denom;
-      const sumSym = terms.map(t => `${condLatex(given, t.node, colorOf)}${toProbLatex(t.node, colorOf)}`).join(' + ');
-      const sumNum = terms.map(t => `${fmtNum(t.cond)} \\cdot ${fmtNum(t.p)}`).join(' + ');
-      steps.push({
-        rule: cand.rule,
-        eq: `\\begin{aligned}${condLatex(arg, given, colorOf)} &= \\dfrac{${condLatex(given, arg, colorOf)}${toProbLatex(arg, colorOf)}}{${sumSym}} \\\\` +
-          ` &= \\dfrac{${fmtNum(target.cond)} \\cdot ${fmtNum(target.p)}}{${sumNum}} \\\\ &= \\dfrac{${fmtNum(target.product)}}{${fmtNum(denom)}} = ${fmtNum(numeric)}\\end{aligned}`,
+    const declared = partitionsOf(this.ctx).find(
+      (part) => part.includes(argKey) && !part.includes(givenKey),
+    );
+    if (declared) {
+      candidates.push({
+        nodes: declared.map(atomNode),
+        rule: RULE.bayes,
+        declared: true,
       });
-      return { numeric, latex: fmtNum(numeric), compound: false };
     }
-    return null;
+    candidates.push({
+      nodes: [arg, complementOf(arg)],
+      rule: RULE.bayesPair,
+      declared: false,
+    });
+    return candidates;
   }
 
-  // ---- the solver proper ---------------------------------------------
-  function solveNode(node, key, ctx, colorOf) {
-    if (node.type === 'EMPTY') return { numeric: 0, latex: '0', compound: false };
-    if (node.type === 'UNIVERSE') return { numeric: 1, latex: '1', compound: false };
-    if (ctx.knownProb.has(key)) {
-      const v = ctx.knownProb.get(key);
-      return { numeric: v, latex: fmtNum(v), compound: false };
+  bayesConditional(given, member, declared) {
+    const value = this.conditionalValue(given, member);
+    if (value) {
+      this.explainConditional(value, given, member);
+      return value.numeric;
     }
-
-    let result = null;
-
-    if (node.type === 'COMPLEMENT') {
-      const inner = solve(node.arg, ctx, colorOf);
-      const numeric = inner.numeric != null ? 1 - inner.numeric : null;
-      const latex = numeric != null ? fmtNum(numeric) : `1 - ${wrapIfCompound(inner)}`;
-      steps.push({
-        rule: 'Quy tắc phần bù',
-        eq: `${toProbLatex(node, colorOf)} = 1 - ${toProbLatex(node.arg, colorOf)}` +
-          (inner.numeric != null ? ` = 1 - ${fmtNum(inner.numeric)} = ${fmtNum(numeric)}` : '')
-      });
-      result = { numeric, latex, compound: numeric == null };
+    if (!declared) {
+      return null;
     }
-
-    else if (node.type === 'UNION' && node.args.length >= 2) {
-      result = tryFlatInclusionExclusion(node, ctx, colorOf);
-      if (!result) {
-        const [first, ...rest] = node.args;
-        const restNode = rest.length === 1 ? rest[0] : flatten({ type: 'UNION', args: rest });
-        const interNode = distributeIntersect(first, restNode);
-        steps.push({
-          rule: 'Nguyên lý bù trừ (Inclusion–Exclusion)',
-          eq: `${toProbLatex(node, colorOf)} = ${toProbLatex(first, colorOf)} + ${toProbLatex(restNode, colorOf)} - ${toProbLatex(interNode, colorOf)}`
-        });
-        const a = solve(first, ctx, colorOf);
-        const b = solve(restNode, ctx, colorOf);
-        const c = solve(interNode, ctx, colorOf);
-        const numeric = (a.numeric != null && b.numeric != null && c.numeric != null) ? a.numeric + b.numeric - c.numeric : null;
-        const latex = numeric != null ? fmtNum(numeric) : `${a.latex} + ${b.latex} - ${wrapIfCompound(c)}`;
-        result = { numeric, latex, compound: numeric == null };
-      }
-    }
-
-    else if (node.type === 'INTERSECT' && node.args.length >= 2) {
-      const args = node.args;
-      let mutexHit = false;
-      outer:
-      for (let i = 0; i < args.length; i++) {
-        for (let j = i + 1; j < args.length; j++) {
-          const ki = canonicalKey(args[i]), kj = canonicalKey(args[j]);
-          if (ctx.mutexPairs.has(pairKey(ki, kj))) {
-            steps.push({
-              rule: 'Xung khắc (mutually exclusive)',
-              eq: `${toProbLatex({ type: 'INTERSECT', args: [args[i], args[j]] }, colorOf)} = 0 \\Rightarrow ${toProbLatex(node, colorOf)} = 0`
-            });
-            mutexHit = true;
-            break outer;
-          }
-        }
-      }
-      if (mutexHit) {
-        result = { numeric: 0, latex: '0', compound: false };
-      } else {
-        const keys = args.map(canonicalKey);
-        const unionIdx = args.findIndex(a => a.type === 'UNION');
-        if (args.length >= 2 && inSameIndependentGroup(keys, ctx)) {
-          const solved = args.map(a => solve(a, ctx, colorOf));
-          const numeric = solved.every(s => s.numeric != null) ? solved.reduce((p, s) => p * s.numeric, 1) : null;
-          const rhsSym = args.map(a => toProbLatex(a, colorOf)).join(' \\cdot ');
-          steps.push({
-            rule: 'Độc lập (independent events)',
-            eq: `${toProbLatex(node, colorOf)} = ${rhsSym}` + (numeric != null ? ` = ${solved.map(s => fmtNum(s.numeric)).join(' \\cdot ')} = ${fmtNum(numeric)}` : '')
-          });
-          result = { numeric, latex: numeric != null ? fmtNum(numeric) : rhsSym, compound: false };
-        } else if (unionIdx !== -1) {
-          const unionArg = args[unionIdx];
-          const others = args.filter((_, i) => i !== unionIdx);
-          const distributed = flatten({
-            type: 'UNION',
-            args: unionArg.args.map(u => flatten({ type: 'INTERSECT', args: [...others, u] }))
-          });
-          steps.push({
-            rule: 'Luật phân phối (giao phân phối trên hợp)',
-            eq: `${toProbLatex(node, colorOf)} = ${toProbLatex(distributed, colorOf)}`
-          });
-          result = solve(distributed, ctx, colorOf);
-        } else {
-          const negFactors = [], posFactors = [];
-          for (const a of args) {
-             if (a.type === 'COMPLEMENT') negFactors.push(a.arg);
-             else posFactors.push(a);
-          }
-          // General conditional-probability split: try every way to
-          // partition the args into two non-empty groups G1 | G2 and look
-          // for a given P(G2|G1) or P(G1|G2). This covers the plain pairwise
-          // case (n=2) and also n>=3 facts framed around a compound
-          // condition or a compound conditioned event, e.g. P(C∩D | A) or
-          // P(D | B∩C) feeding into a 3-way or 4-way intersection. A given
-          // that is only the complement of the one needed (P(Ā|B) for
-          // P(A|B)) counts too, but a stated conditional is preferred.
-          const findSplit = allowComplement => {
-            const n = args.length;
-            for (let mask = 1; mask < (1 << n) - 1; mask++) {
-              const comp = ((1 << n) - 1) ^ mask;
-              if (mask > comp) continue;
-              const g1 = args.filter((_, i) => (mask >> i) & 1);
-              const g2 = args.filter((_, i) => (comp >> i) & 1);
-              const g1Node = flatten(g1.length === 1 ? g1[0] : { type: 'INTERSECT', args: g1 });
-              const g2Node = flatten(g2.length === 1 ? g2[0] : { type: 'INTERSECT', args: g2 });
-              const a = condValue(g2Node, g1Node, ctx), b = condValue(g1Node, g2Node, ctx);
-              const usable = cv => cv && (allowComplement || cv.via === 'direct');
-              if (usable(a)) return { given: g1Node, target: g2Node, cv: a };
-              if (usable(b)) return { given: g2Node, target: g1Node, cv: b };
-            }
-            return null;
-          };
-          const split = hasCondFacts(ctx) && args.length <= 8 ? (findSplit(false) || findSplit(true)) : null;
-          if (split) {
-            const snap = snapshot();
-            explainCond(split.cv, split.target, split.given, colorOf);
-            const pg = solve(split.given, ctx, colorOf);
-            if (pg.numeric != null || !negFactors.length) {
-              const numeric = (pg.numeric != null) ? split.cv.numeric * pg.numeric : null;
-              steps.push({
-                rule: 'Định nghĩa xác suất có điều kiện',
-                eq: `${toProbLatex(node, colorOf)} = ${condLatex(split.target, split.given, colorOf)} \\cdot ${toProbLatex(split.given, colorOf)}` +
-                  (numeric != null ? ` = ${fmtNum(split.cv.numeric)} \\cdot ${fmtNum(pg.numeric)} = ${fmtNum(numeric)}` : '')
-              });
-              result = { numeric, latex: numeric != null ? fmtNum(numeric) : `${fmtNum(split.cv.numeric)} \\cdot ${wrapIfCompound(pg)}`, compound: false };
-            } else {
-              rollback(snap);
-            }
-          }
-          if (!result && negFactors.length > 0) {
-            const X = posFactors.length === 0 ? { type: 'UNIVERSE' } : (posFactors.length === 1 ? posFactors[0] : flatten({ type: 'INTERSECT', args: posFactors }));
-            const Y = negFactors.length === 1 ? negFactors[0] : flatten({ type: 'UNION', args: negFactors });
-            const XYnode = flatten({ type: 'INTERSECT', args: [X, Y] });
-            steps.push({
-              rule: 'Hiệu tập hợp (phần bù tương đối)',
-              eq: `${toProbLatex(node, colorOf)} = ${toProbLatex(X, colorOf)} - ${toProbLatex(XYnode, colorOf)}`
-            });
-            const sx = solve(X, ctx, colorOf);
-            const sxy = solve(XYnode, ctx, colorOf);
-            const numeric = (sx.numeric != null && sxy.numeric != null) ? sx.numeric - sxy.numeric : null;
-            result = { numeric, latex: numeric != null ? fmtNum(numeric) : `${sx.latex} - ${wrapIfCompound(sxy)}`, compound: numeric == null };
-          }
-        }
-      }
-    }
-
-    else if (node.type === 'COND') {
-      const { arg, given } = node;
-      result = tryComplementCond(node, ctx, colorOf) || tryBayes(node, ctx, colorOf);
-      if (!result) {
-        const interNode = flatten({ type: 'INTERSECT', args: [arg, given] });
-        const num = solve(interNode, ctx, colorOf);
-        const den = solve(given, ctx, colorOf);
-        const numeric = (num.numeric != null && den.numeric != null && den.numeric !== 0) ? num.numeric / den.numeric : null;
-        steps.push({
-          rule: 'Định nghĩa xác suất có điều kiện',
-          eq: `P\\left(${toLatex(arg, colorOf)} \\mid ${toLatex(given, colorOf)}\\right) = \\dfrac{${toProbLatex(interNode, colorOf)}}{${toProbLatex(given, colorOf)}}` +
-            (numeric != null ? ` = \\dfrac{${fmtNum(num.numeric)}}{${fmtNum(den.numeric)}} = ${fmtNum(numeric)}` : '')
-        });
-        // A fraction's bar already delimits numerator and denominator, so
-        // num.latex/den.latex never need extra wrapping here even when compound.
-        result = { numeric, latex: numeric != null ? fmtNum(numeric) : `\\dfrac{${num.latex}}{${den.latex}}`, compound: false };
-      }
-    }
-
-    if (!result || result.numeric == null) {
-      const alt = tryReverseComplement(node, ctx, colorOf) || tryIndependentInverse(node, ctx, colorOf) || tryPartitionCompletion(node, ctx, colorOf) || tryTotalProbability(node, key, ctx, colorOf);
-      if (alt) result = alt;
-    }
-
-    if (!result) {
-      if (node.type === 'ATOM') missing.add(node.name);
-      result = { numeric: null, latex: toProbLatex(node, colorOf), compound: false };
-    }
-    return result;
+    const outcome = this.solveNested({ type: 'COND', arg: given, given: member });
+    return isKnown(outcome) ? outcome.numeric : null;
   }
 
-  return { solve, steps, missing, cache };
+  bayesTerms(given, candidate) {
+    const terms = [];
+    for (const member of candidate.nodes) {
+      const conditional = this.bayesConditional(given, member, candidate.declared);
+      const weight = this.solveNested(member);
+      if (conditional === null || !isKnown(weight)) {
+        return null;
+      }
+      terms.push({
+        node: member,
+        cond: conditional,
+        p: weight.numeric,
+        product: conditional * weight.numeric,
+      });
+    }
+    return terms;
+  }
+
+  attemptBayes(node, candidate) {
+    const point = this.checkpoint();
+    const terms = this.bayesTerms(node.given, candidate);
+    const argKey = canonicalKey(node.arg);
+    const targetIndex = candidate.nodes.findIndex(
+      (member) => canonicalKey(member) === argKey,
+    );
+    const denominator = terms ? terms.reduce((sum, term) => sum + term.product, 0) : 0;
+    if (terms === null || targetIndex < 0 || denominator === 0) {
+      this.rollback(point);
+      return null;
+    }
+    const target = terms[targetIndex];
+    const numeric = target.product / denominator;
+    const equation = this.bayesEquation(node, { terms, target, denominator, numeric });
+    this.pushStep(candidate.rule, equation);
+    return solved(numeric);
+  }
+
+  bayesEquation(node, figures) {
+    const { terms, target, denominator, numeric } = figures;
+    const { arg, given } = node;
+    const sumSymbolic = terms
+      .map((term) => this.condLatex(given, term.node) + this.probLatex(term.node))
+      .join(' + ');
+    const sumNumbers = terms
+      .map((term) => `${fmtNum(term.cond)} \\cdot ${fmtNum(term.p)}`)
+      .join(' + ');
+    const numerator = this.condLatex(given, arg) + this.probLatex(arg);
+    return `\\begin{aligned}${this.condLatex(arg, given)} &= \\dfrac{${numerator}}{${sumSymbolic}} \\\\`
+      + ` &= \\dfrac{${fmtNum(target.cond)} \\cdot ${fmtNum(target.p)}}{${sumNumbers}} \\\\`
+      + ` &= \\dfrac{${fmtNum(target.product)}}{${fmtNum(denominator)}}`
+      + ` = ${fmtNum(numeric)}\\end{aligned}`;
+  }
+
+  /**
+   * When the rules cannot close a node but the facts determine it as a whole
+   * (a formula run backwards, a probability pinned down by a partition...),
+   * the linear model supplies just that node as one step and the rules carry
+   * on from there, instead of the whole solution being replaced by a linear one.
+   * @param {object} node - simplified node
+   * @returns {object|null} outcome, or null when no model or not determined
+   */
+  tryLinear(node) {
+    const model = this.ctx.linear;
+    if (!model || model.problem || model.regionCount > MAX_LINEAR_FALLBACK_REGIONS) {
+      return null;
+    }
+    const explanation = explainViaLinear(node, model, this.colorOf);
+    if (!explanation) {
+      return null;
+    }
+    this.steps.push(...explanation.steps);
+    return solved(explanation.numeric);
+  }
+}
+
+/**
+ * Creates a solver. One solver belongs to one context: its cache is keyed by
+ * event only, so the same solver must always be given the same context.
+ * @returns {RuleSolver} a fresh solver
+ */
+function makeSolver() {
+  return new RuleSolver();
 }

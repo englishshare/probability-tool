@@ -7,6 +7,7 @@ const $ = id => document.getElementById(id);
 const STORAGE_KEY = 'xs-tap-hop:v2';
 
 const state = {
+  editingKey: null,        // key of the hypothesis being edited, if any
   hypotheses: [],          // { node, value, key }
   independentGroups: [],   // { names: [...] }
   mutexPairs: [],          // [nameA, nameB]
@@ -118,15 +119,59 @@ function loadSavedState() {
     return d && d.v === 2 ? d : null;
   } catch (e) { return null; }
 }
-function applySnapshot(d) {
-  state.hypotheses = [];
-  for (const x of d.hyps || []) {
-    try { const node = flatten(parseQuery(x.t).arg); state.hypotheses.push({ node, value: x.v, key: canonicalKey(node) }); } catch (e) { /* drop unreadable entry */ }
+/**
+ * Reads one saved hypothesis, or returns null when it is unusable. A saved
+ * state may come from a link anybody can craft, so nothing in it is trusted.
+ * @param {{t: string, v: number}} saved - one entry of the saved hypotheses
+ * @returns {{node: object, value: number, key: string}|null} hypothesis
+ */
+function readSavedHypothesis(saved) {
+  const isUsable = saved && typeof saved.t === 'string'
+    && Number.isFinite(saved.v) && saved.v >= 0 && saved.v <= 1;
+  if (!isUsable) {
+    return null;
   }
-  state.independentGroups = (d.indep || []).map(names => ({ names: names.slice() }));
-  state.mutexPairs = (d.mutex || []).map(p => p.slice());
+  try {
+    const node = flatten(parseQuery(saved.t).arg);
+    return { node, value: saved.v, key: canonicalKey(node) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Keeps only well-formed event names, without repeats.
+ * @param {*} names - what a saved state holds for one declaration
+ * @returns {Array<string>} valid names, or an empty array
+ */
+function validEventNames(names) {
+  if (!Array.isArray(names)) {
+    return [];
+  }
+  return [...new Set(names.filter(isValidEventName))];
+}
+
+/**
+ * Cleans a list of saved name groups, dropping groups left with fewer than
+ * `minimum` valid names.
+ * @param {*} groups - what a saved state holds for one kind of declaration
+ * @param {number} minimum - fewest names a group needs
+ * @returns {Array<Array<string>>} cleaned groups
+ */
+function validNameGroups(groups, minimum) {
+  if (!Array.isArray(groups)) {
+    return [];
+  }
+  return groups.map(validEventNames).filter((names) => names.length >= minimum);
+}
+
+function applySnapshot(d) {
+  state.editingKey = null;
+  state.hypotheses = (d.hyps || []).map(readSavedHypothesis).filter(Boolean);
+  state.independentGroups = validNameGroups(d.indep, 2).map(names => ({ names }));
+  state.mutexPairs = validNameGroups(d.mutex, 2).filter(pair => pair.length === 2);
   // older saves kept a single partition under `partition`
-  state.partitions = (d.partitions || (d.partition ? [d.partition] : [])).map(p => p.slice());
+  state.partitions = validNameGroups(d.partitions || (d.partition ? [d.partition] : []), 2);
   if (typeof d.expr === 'string') $('exprInput').value = d.expr;
   if (typeof d.latex === 'string') $('latexInput').value = d.latex;
   activateTab(d.mode || 'text', false);
@@ -197,7 +242,7 @@ function addFact(exprText, valueText) {
   state.hypotheses = next;
   renderHypothesesList();
   saveState();
-  return { ok: true, updated: idx >= 0 };
+  return { ok: true, updated: idx >= 0, key };
 }
 
 function removeWithUndo(label, mutate) {
@@ -215,15 +260,17 @@ function renderHypothesesList() {
   $('hypCount').textContent = total ? `(${total})` : '';
   if (!total) { list.append(h('p', { class: 'hint empty-hint', text: 'Chưa có giả thiết nào. Thêm bên dưới hoặc nạp một ví dụ mẫu.' })); return; }
 
-  const row = (latexOrText, isLatex, removeLabel, onRemove) => {
+  const row = (latexOrText, isLatex, removeLabel, onRemove, onEdit) => {
     const eq = h('span', { class: 'hyp-eq' });
     if (isLatex) renderKatexTo(eq, latexOrText, false); else eq.textContent = latexOrText;
-    return h('div', { class: 'hyp-row', role: 'listitem' }, eq,
+    const editButton = onEdit ? h('button', { type: 'button', class: 'hyp-edit', 'aria-label': removeLabel.replace('Xóa', 'Sửa'), title: 'Sửa', onclick: onEdit, text: '\u270E' }) : null;
+    return h('div', { class: 'hyp-row', role: 'listitem' }, eq, editButton,
       h('button', { type: 'button', class: 'hyp-remove', 'aria-label': removeLabel, title: 'Xóa', onclick: onRemove, text: '×' }));
   };
 
   state.hypotheses.forEach((x, i) => list.append(row(hypothesisLatex(x.node, x.value), true, 'Xóa giả thiết ' + plainFact(x),
-    () => removeWithUndo('Đã xóa giả thiết ' + plainFact(x), () => state.hypotheses.splice(i, 1)))));
+    () => removeWithUndo('Đã xóa giả thiết ' + plainFact(x), () => state.hypotheses.splice(i, 1)),
+    () => startEditingHypothesis(x))));
   state.independentGroups.forEach((g, i) => list.append(row(`Độc lập: ${g.names.join(', ')}`, false, 'Xóa khai báo độc lập ' + g.names.join(', '),
     () => removeWithUndo('Đã xóa khai báo độc lập', () => state.independentGroups.splice(i, 1)))));
   state.mutexPairs.forEach((p, i) => list.append(row(`Xung khắc: ${p.join(', ')}`, false, 'Xóa khai báo xung khắc ' + p.join(', '),
@@ -247,6 +294,100 @@ function closeModal() {
 // form, an exercise). `cfg.onConfirm(value)` may return an error string (the
 // dialog stays open and shows it), { keepOpen, ok, message } to show feedback
 // without closing, or nothing to close.
+const EVENT_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9]{0,11}$/;
+const RESERVED_EVENT_NAMES = new Set(['U', 'u']);
+const NEW_NAME_SEPARATORS = /[\s,;]+/;
+
+/**
+ * Tells whether a string can name an event: a letter then letters or digits.
+ * "U" and "u" are the union operator and cannot be names.
+ * @param {*} name - candidate name
+ * @returns {boolean} true when the name is acceptable
+ */
+function isValidEventName(name) {
+  return typeof name === 'string' && EVENT_NAME_PATTERN.test(name)
+    && !RESERVED_EVENT_NAMES.has(name);
+}
+
+/**
+ * Splits typed text such as "B1, B2 B3" into names.
+ * @param {string} text - what was typed
+ * @returns {Array<string>} the names, in order
+ */
+function splitNewNames(text) {
+  return text.split(NEW_NAME_SEPARATORS).filter(Boolean);
+}
+
+/**
+ * The picker of a declaration dialog: one toggle chip per known event, and a
+ * field to type names of events that do not exist yet (so a partition can be
+ * declared first, before any fact mentions B1, B2, B3).
+ * @param {object} cfg - dialog settings: atoms (known events) and max
+ * @param {Array<string>} selected - names chosen so far, modified in place
+ * @param {Array<HTMLElement>} chips - chips shown, modified in place
+ * @param {Function} refresh - redraws the dialog summary and button states
+ * @returns {{element: HTMLElement, input: HTMLInputElement}} the picker
+ */
+function createChipPicker(cfg, selected, chips, refresh) {
+  const grid = h('div', { class: 'chip-grid', role: 'group', 'aria-label': 'Chọn biến cố' });
+  const known = new Set();
+  const select = (name) => {
+    const hasRoom = cfg.max === null || cfg.max === undefined || selected.length < cfg.max;
+    if (!selected.includes(name) && hasRoom) {
+      selected.push(name);
+    }
+  };
+  const toggle = (name) => {
+    const index = selected.indexOf(name);
+    if (index >= 0) {
+      selected.splice(index, 1);
+    } else {
+      select(name);
+    }
+    refresh();
+  };
+  const addChip = (name) => {
+    const chip = h('button', {
+      type: 'button', class: 'chip-option', 'data-name': name,
+      'aria-pressed': 'false', text: name, onclick: () => toggle(name),
+    });
+    chip.style.setProperty('--chip-color', colorOf(name));
+    known.add(name);
+    chips.push(chip);
+    grid.append(chip);
+  };
+  cfg.atoms.forEach(addChip);
+  const message = h('p', { class: 'chip-new-error', role: 'alert', hidden: true });
+  const input = h('input', {
+    type: 'text', class: 'chip-new-input', 'aria-label': 'Tên biến cố mới',
+    placeholder: 'Biến cố mới, vd B1, B2, B3', autocomplete: 'off', spellcheck: 'false',
+  });
+  const addTyped = () => {
+    const names = splitNewNames(input.value);
+    const invalid = names.filter((name) => !isValidEventName(name));
+    message.hidden = invalid.length === 0;
+    message.textContent = `Tên không hợp lệ: ${invalid.join(', ')}. Dùng chữ cái rồi chữ cái/chữ số, tối đa 12 ký tự (U và u dành cho phép hợp).`;
+    names.filter(isValidEventName).forEach((name) => {
+      if (!known.has(name)) {
+        addChip(name);
+      }
+      select(name);
+    });
+    input.value = invalid.join(' ');
+    refresh();
+  };
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
+      addTyped();
+    }
+  });
+  const addButton = h('button', { type: 'button', class: 'btn btn-small', text: 'Thêm', 'aria-label': 'Thêm biến cố mới', onclick: addTyped });
+  const element = h('div', { class: 'chip-picker' }, grid, h('div', { class: 'chip-new' }, input, addButton), message);
+  return { element, input };
+}
+
 function openModal(cfg) {
   const bd = $('modalBackdrop'), box = $('modalContent');
   modalOpener = document.activeElement;
@@ -257,6 +398,7 @@ function openModal(cfg) {
   const confirmBtn = h('button', { type: 'button', class: 'btn-primary btn-compact', text: cfg.confirmLabel || 'Xác nhận', disabled: true });
   const chips = [];
   let custom = null;
+  let newNameInput = null;
 
   const refresh = () => {
     if (custom) {
@@ -281,21 +423,10 @@ function openModal(cfg) {
   box.append(h('h3', { id: 'modalTitle', text: cfg.title }), h('p', { class: 'hint', text: cfg.description }));
   if (cfg.build) {
     custom = cfg.build(box, refresh, closeModal);
-  } else if (!cfg.atoms.length) {
-    box.append(h('p', { class: 'hint', text: 'Chưa có biến cố nào. Hãy nhập biểu thức hoặc thêm giả thiết trước.' }));
   } else {
-    const grid = h('div', { class: 'chip-grid', role: 'group', 'aria-label': 'Chọn biến cố' });
-    cfg.atoms.forEach(name => {
-      const chip = h('button', { type: 'button', class: 'chip-option', 'data-name': name, 'aria-pressed': 'false', text: name,
-        onclick: () => {
-          const i = selected.indexOf(name);
-          if (i >= 0) selected.splice(i, 1); else if (cfg.max == null || selected.length < cfg.max) selected.push(name);
-          refresh();
-        } });
-      chip.style.setProperty('--chip-color', colorOf(name));
-      chips.push(chip); grid.append(chip);
-    });
-    box.append(grid);
+    const picker = createChipPicker(cfg, selected, chips, refresh);
+    newNameInput = picker.input;
+    box.append(picker.element);
   }
   confirmBtn.addEventListener('click', () => {
     const res = cfg.onConfirm(custom ? custom.value() : selected.slice());
@@ -319,7 +450,7 @@ function openModal(cfg) {
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   };
   bd.addEventListener('keydown', modalKeyHandler);
-  ((custom && custom.focus) || chips[0] || box.querySelector('button')).focus();
+  ((custom && custom.focus) || chips[0] || newNameInput || box.querySelector('button')).focus();
 }
 
 function declarationCount() {
@@ -439,40 +570,104 @@ function bandThumb(canvas, top, bottom) {
 
 function setImgStatus(msg) { $('imgStatus').textContent = msg || ''; }
 
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const WIDE_IMAGE_LIMIT = 1000;
+const SMALL_IMAGE_LIMIT = 400;
+const SMALL_IMAGE_TARGET = 640;
+const MAX_UPSCALE = 2;
+
+/**
+ * Scales an image for recognition: wide images down, small ones up a little so
+ * thin strokes survive thresholding.
+ * @param {HTMLImageElement} img - the loaded image
+ * @returns {HTMLCanvasElement} canvas with a white background and the image
+ */
+function canvasForRecognition(img) {
+  let scale = 1;
+  if (img.width > WIDE_IMAGE_LIMIT) {
+    scale = WIDE_IMAGE_LIMIT / img.width;
+  } else if (img.width < SMALL_IMAGE_LIMIT) {
+    scale = Math.min(MAX_UPSCALE, SMALL_IMAGE_TARGET / img.width);
+  }
+  const width = Math.max(1, Math.round(img.width * scale));
+  const height = Math.max(1, Math.round(img.height * scale));
+  const canvas = makeCanvasEl(width, height);
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, width, height);
+  context.drawImage(img, 0, 0, width, height);
+  return canvas;
+}
+
+/**
+ * Shows what was read from an image: one expression goes straight into the
+ * expression box, several lines open the review list.
+ * @param {Array<{text: string}>} lines - recognised lines
+ * @param {HTMLCanvasElement} canvas - the image they came from
+ * @returns {void}
+ */
+function showRecognizedLines(lines, canvas) {
+  if (lines.length === 0) {
+    setImgStatus('Không tìm thấy chữ nào trong ảnh. Thử ảnh rõ nét và cắt sát phần chữ hơn.');
+    return;
+  }
+  if (lines.length === 1 && !lines[0].text.includes('=')) {
+    $('exprInput').value = lines[0].text;
+    activateTab('text', false);
+    setImgStatus(`Đã nhận diện: “${lines[0].text}” — kiểm tra và sửa lại nếu cần trước khi bấm Giải.`);
+    showToast('Đã đưa kết quả nhận diện vào ô biểu thức. Hãy kiểm tra lại trước khi giải.');
+    saveState();
+    return;
+  }
+  setImgStatus(`Đã nhận diện ${lines.length} dòng — kiểm tra, sửa chữ nếu sai, rồi chọn cách dùng cho từng dòng.`);
+  renderImageReview(lines, canvas);
+}
+
+/**
+ * Recognises a loaded image, reporting progress and keeping the page responsive.
+ * @param {HTMLImageElement} img - the loaded image
+ * @param {string} dataUrl - the image as a data URL, for the preview
+ * @returns {Promise<void>} resolves when the result is on screen
+ */
+async function recognizeImage(img, dataUrl) {
+  $('imgPreview').src = dataUrl;
+  $('imgPreviewWrap').hidden = false;
+  const canvas = canvasForRecognition(img);
+  setImgStatus('Đang chuẩn bị bộ mẫu chữ…');
+  await yieldToBrowser();
+  try {
+    const templates = getImgTemplates();
+    const report = (index, count) => setImgStatus(`Đang nhận diện dòng ${index + 1}/${count}…`);
+    const lines = await recognizeLinesProgressively(canvas, templates, makeCanvasEl, report);
+    showRecognizedLines(lines.filter((line) => line.text.trim()), canvas);
+  } catch (error) {
+    setImgStatus(`Không xử lý được ảnh này: ${error.message}`);
+  }
+}
+
+/**
+ * Entry point for a chosen, dropped or pasted image file.
+ * @param {File|null} file - the file, if any
+ * @returns {void}
+ */
 function handleImageFile(file) {
-  if (!file) return;
-  if (!/^image\//.test(file.type)) { setImgStatus('Tệp này không phải ảnh.'); return; }
-  if (file.size > 20 * 1024 * 1024) { setImgStatus('Ảnh quá lớn (tối đa 20 MB).'); return; }
+  if (!file) {
+    return;
+  }
+  if (!/^image\//.test(file.type)) {
+    setImgStatus('Tệp này không phải ảnh.');
+    return;
+  }
+  if (file.size > MAX_IMAGE_BYTES) {
+    setImgStatus('Ảnh quá lớn (tối đa 20 MB).');
+    return;
+  }
   setImgStatus('Đang xử lý ảnh…');
   $('imgReviewArea').innerHTML = '';
   const reader = new FileReader();
   reader.onload = () => {
     const img = new Image();
-    img.onload = () => {
-      $('imgPreview').src = reader.result;
-      $('imgPreviewWrap').hidden = false;
-      // modest upscaling of small crops so thin strokes survive thresholding
-      const scale = img.width > 1000 ? 1000 / img.width : (img.width < 400 ? Math.min(2, 640 / img.width) : 1);
-      const canvas = makeCanvasEl(Math.max(1, Math.round(img.width * scale)), Math.max(1, Math.round(img.height * scale)));
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      let lines;
-      try { lines = recognizeLinesDetailed(canvas, getImgTemplates(), makeCanvasEl); }
-      catch (e) { setImgStatus('Không xử lý được ảnh này: ' + e.message); return; }
-      lines = lines.filter(l => l.text.trim());
-      if (!lines.length) { setImgStatus('Không tìm thấy chữ nào trong ảnh. Thử ảnh rõ nét và cắt sát phần chữ hơn.'); return; }
-      if (lines.length === 1 && !lines[0].text.includes('=')) {
-        $('exprInput').value = lines[0].text;
-        activateTab('text', false);
-        setImgStatus(`Đã nhận diện: “${lines[0].text}” — kiểm tra và sửa lại nếu cần trước khi bấm Giải.`);
-        showToast('Đã đưa kết quả nhận diện vào ô biểu thức. Hãy kiểm tra lại trước khi giải.');
-        saveState();
-        return;
-      }
-      setImgStatus(`Đã nhận diện ${lines.length} dòng — kiểm tra, sửa chữ nếu sai, rồi chọn cách dùng cho từng dòng.`);
-      renderImageReview(lines, canvas);
-    };
+    img.onload = () => recognizeImage(img, reader.result);
     img.onerror = () => setImgStatus('Không đọc được ảnh này.');
     img.src = reader.result;
   };
@@ -480,7 +675,6 @@ function handleImageFile(file) {
   reader.readAsDataURL(file);
 }
 
-// ---------------------------------------------------------------- export
 function copyLatexSolution(steps, queryLatex, finalResult, btn) {
   const tex = buildLatexSnippet(steps, queryLatex, finalResult);
   const done = () => {
@@ -513,6 +707,76 @@ function downloadResultsPng(el) {
 }
 
 // ---------------------------------------------------------------- solving
+/**
+ * Short note on how a solution was derived, appended to the percentage.
+ * @param {string} via - 'rule', 'linear' or 'hybrid'
+ * @returns {string} text, or an empty string for a purely rule-based solution
+ */
+function methodNote(via) {
+  if (via === 'linear') {
+    return ' · suy ngược bằng hệ phương trình tuyến tính';
+  }
+  if (via === 'hybrid') {
+    return ' · kết hợp quy tắc và hệ phương trình tuyến tính';
+  }
+  return '';
+}
+
+/**
+ * The exact range a probability can take given the facts, as a sentence.
+ * @param {object|null} model - linear model, or null
+ * @param {object} queryNode - the query expression
+ * @returns {string} sentence, or an empty string when no range is known
+ */
+function rangeSentence(model, queryNode) {
+  const range = model && !model.problem ? model.bounds(queryNode) : null;
+  if (!range) {
+    return '';
+  }
+  return ` Với các giả thiết hiện có, giá trị này có thể nằm trong khoảng từ ${fmtNum(range.min)} đến ${fmtNum(range.max)}.`;
+}
+
+/**
+ * Explains why a query has no number: undefined, or not enough facts.
+ * @param {object} out - the engine's answer
+ * @param {object} queryNode - the query expression
+ * @returns {string} message for the result card
+ */
+function unresolvedNote(out, queryNode) {
+  if (out.undefinedReason) {
+    return out.undefinedReason;
+  }
+  const missing = out.missing && out.missing.size
+    ? ` Còn thiếu giá trị cho: ${[...out.missing].join(', ')}.`
+    : '';
+  const advice = ' Thử thêm giả thiết hoặc khai báo độc lập / xung khắc / phân hoạch nếu đề bài có nói.';
+  return `Chưa đủ giả thiết để tính ra số.${missing}${rangeSentence(out.model, queryNode)}${advice}`;
+}
+
+/**
+ * One equation of a step, shown under the step's main formula.
+ * @param {string} latex - the equation
+ * @returns {HTMLElement} element
+ */
+function renderConstraintLine(latex) {
+  const line = h('div', { class: 'step-eq step-constraint' });
+  renderKatexTo(line, latex, false);
+  return line;
+}
+
+/**
+ * One step of the worked solution.
+ * @param {{rule: string, eq: string, note: (string|undefined), lines: (Array|undefined)}} step
+ * @returns {HTMLElement} list item
+ */
+function renderStep(step) {
+  const equation = h('div', { class: 'step-eq' });
+  renderKatexTo(equation, step.eq, true);
+  const note = step.note ? h('p', { class: 'step-note', text: step.note }) : null;
+  const lines = (step.lines || []).map(renderConstraintLine);
+  return h('li', { class: 'step' }, h('div', { class: 'step-rule', text: step.rule }), equation, note, ...lines);
+}
+
 function runSolve() {
   const body = $('resultsBody');
   body.innerHTML = '';
@@ -522,7 +786,9 @@ function runSolve() {
   if (!text.trim()) { note('Hãy nhập một biểu thức trước.'); return; }
   let query;
   try { query = parseQuery(text); } catch (e) { note('Không đọc được biểu thức: ' + e.message, 'error'); return; }
-  const queryNode = flatten(query.arg);
+  // the query as typed (tidied, not simplified): the engine states any
+  // simplification it makes as a step instead of changing the question silently
+  const queryNode = flattenBasic(query.arg);
   const ctx = buildContext();
   let out;
   try { out = solveQuery(queryNode, ctx, colorOf); } catch (e) { note('Có lỗi khi giải biểu thức này: ' + e.message, 'error'); return; }
@@ -562,23 +828,23 @@ function runSolve() {
   }
   const card = h('section', { class: 'result-card' + (out.numeric == null ? ' unresolved' : ''), 'aria-labelledby': 'resLabel' },
     h('div', { class: 'result-head' }, h('h3', { id: 'resLabel', class: 'result-label', text: 'Kết quả' }), toolbar), ans);
-  if (out.numeric != null) card.append(h('p', { class: 'result-aux', text: `≈ ${fmtNum(out.numeric * 100)}%` + (out.via === 'linear' ? ' · suy ngược bằng hệ phương trình tuyến tính' : '') }));
-  else {
-    card.append(h('p', { class: 'missing-note', text: 'Chưa đủ giả thiết để tính ra số.' + (out.missing && out.missing.size ? ' Còn thiếu giá trị cho: ' + [...out.missing].join(', ') + '.' : '') + ' Thử thêm giả thiết hoặc khai báo độc lập / xung khắc / phân hoạch nếu đề bài có nói.' }));
+  if (out.numeric != null) {
+    card.append(h('p', { class: 'result-aux', text: `≈ ${fmtNum(out.numeric * 100)}%${methodNote(out.via)}` }));
+  } else {
+    card.append(h('p', { class: 'missing-note', text: unresolvedNote(out, queryNode) }));
   }
   body.append(card);
 
   // --- steps
   body.append(h('h3', { class: 'section-title', text: 'Các bước giải' }));
   if (!out.steps.length) {
-    body.append(h('p', { class: 'hint', text: 'Biểu thức này trùng khớp trực tiếp với một giả thiết đã biết, không cần khai triển thêm.' }));
+    const text = out.numeric === null
+      ? 'Chưa có bước giải vì chưa tính ra được kết quả.'
+      : 'Biểu thức này trùng khớp trực tiếp với một giả thiết đã biết, không cần khai triển thêm.';
+    body.append(h('p', { class: 'hint', text }));
   } else {
     const ol = h('ol', { class: 'steps' });
-    out.steps.forEach(s => {
-      const eq = h('div', { class: 'step-eq' });
-      renderKatexTo(eq, s.eq, true);
-      ol.append(h('li', { class: 'step' }, h('div', { class: 'step-rule', text: s.rule }), eq, s.note ? h('p', { class: 'step-note', text: s.note }) : null));
-    });
+    out.steps.forEach(step => ol.append(renderStep(step)));
     body.append(ol);
   }
 
@@ -702,40 +968,69 @@ function loadExerciseIntoTool(ex) {
   runSolve();
 }
 
+const PRACTICE_MESSAGES = {
+  precision: 'Giá trị làm tròn đúng nhưng chưa đủ chính xác: đáp án là một số dài, hãy ghi dưới dạng phân số hoặc làm tròn ít nhất 3 chữ số thập phân.',
+  truncated: 'Gần đúng, nhưng bạn đã cắt bớt chữ số thay vì làm tròn — chữ số cuối cần làm tròn lên.',
+  close: 'Gần đúng nhưng chưa chính xác: đáp án không khớp từng chữ số. Hãy kiểm tra lại phép tính (ghi phân số sẽ tránh được sai số làm tròn).',
+  wrong: 'Chưa đúng, thử lại nhé (hoặc bấm “Gợi ý”).',
+  invalid: 'Không đọc được đáp án. Hãy nhập số thập phân (0.35), phân số (7/20) hoặc phần trăm (35%).',
+};
+
 function openPracticeDialog() {
   let seed = (Date.now() % 1000003) | 0;
   let ex = makeExercise(seed);
+  let view = 'story';
   openModal({
     title: 'Luyện tập', confirmLabel: 'Kiểm tra', cancelLabel: 'Đóng',
-    description: 'Đề ngẫu nhiên, luôn có đáp án. Tự tính rồi kiểm tra; cần xem cách giải thì nạp đề vào công cụ.',
+    description: 'Đề ngẫu nhiên, luôn có đáp án. Đáp án được chấm chính xác: viết phân số, hoặc số thập phân làm tròn đúng (từ 3 chữ số thập phân với số dài).',
     build: (box, refresh, close) => {
+      const storyEl = h('div', { class: 'practice-story' });
       const factsEl = h('ul', { class: 'practice-facts' });
       const questionEl = h('p', { class: 'practice-question' });
       const hintEl = h('p', { class: 'hint', hidden: true });
-      const answer = h('input', { type: 'text', class: 'practice-answer', 'aria-label': 'Đáp án của bạn (số thập phân hoặc phân số)', placeholder: 'Đáp án: 0.35 hoặc 7/20', inputmode: 'decimal', spellcheck: 'false', autocomplete: 'off', oninput: refresh });
+      const revealEl = h('p', { class: 'hint', hidden: true });
+      const answer = h('input', { type: 'text', class: 'practice-answer', 'aria-label': 'Đáp án của bạn (số thập phân, phân số hoặc phần trăm)', placeholder: 'Đáp án: 0.35 hoặc 7/20', inputmode: 'decimal', spellcheck: 'false', autocomplete: 'off', oninput: refresh });
+      const toggle = h('button', { type: 'button', class: 'btn btn-small', onclick: () => { view = view === 'story' ? 'formal' : 'story'; render(); } });
       const render = () => {
+        const asStory = view === 'story' && ex.story;
+        storyEl.hidden = !asStory; factsEl.hidden = !!asStory; questionEl.hidden = !!asStory;
+        toggle.textContent = asStory ? 'Xem dạng ký hiệu' : 'Xem dạng lời văn'; toggle.hidden = !ex.story;
+        storyEl.innerHTML = '';
+        if (ex.story) {
+          ex.story.lines.forEach(l => storyEl.append(h('p', { text: l })));
+          const ev = h('p', { class: 'practice-events' }, 'Gọi ');
+          ex.story.events.forEach(([name, desc], i) => {
+            const nm = h('strong', { text: name }); nm.style.color = colorOf(name);
+            ev.append(nm, ` là biến cố “${desc}”` + (i < ex.story.events.length - 1 ? '; ' : '.'));
+          });
+          storyEl.append(ev, h('p', { class: 'practice-question', text: ex.story.ask }));
+        }
         factsEl.innerHTML = '';
         ex.facts.forEach(([e, val]) => { const li = h('li'); const node = flatten(parseQuery(e).arg); renderKatexTo(li, hypothesisLatex(node, parseValueInput(val)), false); factsEl.append(li); });
         ex.indep.forEach(g => factsEl.append(h('li', { text: g.join(', ') + ' độc lập với nhau' })));
         ex.mutex.forEach(g => factsEl.append(h('li', { text: g.join(', ') + ' đôi một xung khắc' })));
         ex.partitions.forEach(p => factsEl.append(h('li', { text: p.join(', ') + ' là một phân hoạch' })));
-        questionEl.textContent = '';
-        questionEl.append('Tính ');
+        questionEl.textContent = 'Tính ';
         const q = h('span'); renderKatexTo(q, toProbLatex(flatten(parseQuery(ex.question).arg), colorOf), false); questionEl.append(q);
         hintEl.textContent = 'Gợi ý: ' + ex.hint; hintEl.hidden = true;
+        revealEl.hidden = true;
         answer.value = '';
         refresh();
       };
-      box.append(factsEl, questionEl, answer, hintEl, h('div', { class: 'practice-actions' },
+      box.append(storyEl, factsEl, questionEl, answer, hintEl, revealEl, h('div', { class: 'practice-actions' },
+        toggle,
         h('button', { type: 'button', class: 'btn btn-small', text: 'Gợi ý', onclick: () => { hintEl.hidden = !hintEl.hidden; } }),
+        h('button', { type: 'button', class: 'btn btn-small', text: 'Xem đáp án', onclick: () => { revealEl.textContent = 'Đáp án: ' + describeAnswer(ex); revealEl.hidden = false; } }),
         h('button', { type: 'button', class: 'btn btn-small', text: 'Đề khác', onclick: () => { seed += 7919; ex = makeExercise(seed); render(); answer.focus(); } }),
         h('button', { type: 'button', class: 'btn btn-small', text: 'Xem lời giải trong công cụ', onclick: () => { const cur = ex; close(); loadExerciseIntoTool(cur); } })));
       render();
       return { ready: () => answer.value.trim() !== '', value: () => answer.value, focus: answer, summary: () => '' };
     },
-    onConfirm: text => answerMatches(ex, text)
-      ? { keepOpen: true, ok: true, message: 'Chính xác! Đáp án là ' + fmtNum(ex.answer) + '. Bấm “Đề khác” để làm tiếp.' }
-      : { keepOpen: true, ok: false, message: 'Chưa đúng, thử lại nhé (hoặc bấm “Gợi ý”). Đáp án được chấp nhận sai số nhỏ khi làm tròn.' },
+    onConfirm: text => {
+      const { verdict } = gradeAnswer(ex, text);
+      if (verdict === 'correct') return { keepOpen: true, ok: true, message: `Chính xác! Đáp án là ${describeAnswer(ex)}. Bấm “Đề khác” để làm tiếp.` };
+      return { keepOpen: true, ok: false, message: PRACTICE_MESSAGES[verdict] };
+    },
   });
 }
 
@@ -794,6 +1089,61 @@ function loadExample(id, solve) {
 }
 
 // ---------------------------------------------------------------- wiring
+/**
+ * A probability as the person would type it: an exact small fraction when the
+ * value is one (2/3), otherwise a decimal.
+ * @param {number} value - probability
+ * @returns {string} text for the value field
+ */
+function valueToText(value) {
+  const fraction = bestFraction(value);
+  const isNiceFraction = fraction && fraction.exact && fraction.q > 1 && fraction.q <= 1000;
+  return isNiceFraction ? `${fraction.p}/${fraction.q}` : fmtNum(value);
+}
+
+/**
+ * Loads a stated fact back into the form to change it. Saving replaces the
+ * fact, even when its expression was edited.
+ * @param {{node: object, value: number, key: string}} entry - the hypothesis
+ * @returns {void}
+ */
+function startEditingHypothesis(entry) {
+  state.editingKey = entry.key;
+  $('hypExpr').value = exprToText(entry.node);
+  $('hypValue').value = valueToText(entry.value);
+  showHypError('');
+  $('hypValue').focus();
+  $('hypValue').select();
+  showToast(`Đang sửa ${plainFact(entry)}. Sửa rồi bấm Thêm để lưu.`, {
+    action: { label: 'Hủy sửa', onClick: cancelEditingHypothesis },
+  });
+}
+
+/**
+ * Leaves edit mode without saving.
+ * @returns {void}
+ */
+function cancelEditingHypothesis() {
+  state.editingKey = null;
+  $('hypExpr').value = '';
+  $('hypValue').value = '';
+}
+
+/**
+ * After a successful save, removes the fact that was being edited when the
+ * new text names a different event.
+ * @param {string} savedKey - key of the fact that was just saved
+ * @returns {void}
+ */
+function finishEditingHypothesis(savedKey) {
+  if (state.editingKey && state.editingKey !== savedKey) {
+    state.hypotheses = state.hypotheses.filter((entry) => entry.key !== state.editingKey);
+    renderHypothesesList();
+    saveState();
+  }
+  state.editingKey = null;
+}
+
 function submitHypothesis() {
   let exprText = $('hypExpr').value, valueText = $('hypValue').value;
   if (!valueText.trim() && exprText.includes('=')) {
@@ -802,6 +1152,7 @@ function submitHypothesis() {
   }
   const res = addFact(exprText, valueText);
   if (!res.ok) { showHypError(res.error); return; }
+  finishEditingHypothesis(res.key);
   showHypError('');
   $('hypExpr').value = ''; $('hypValue').value = '';
   $('hypExpr').focus();

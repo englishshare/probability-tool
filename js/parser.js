@@ -1,398 +1,534 @@
-/* ============================================================
-   PARSER: tokenizer + recursive-descent parser for set/probability expressions
-   ============================================================ */
+/**
+ * Parser for set and probability expressions: a tokenizer and a
+ * recursive-descent parser.
+ *
+ * Grammar, lowest to highest precedence:
+ *   condExpr  := unionExpr (PIPE unionExpr)?
+ *   unionExpr := interExpr (UNION interExpr)*
+ *   interExpr := complExpr ((INTERSECT | DIFF)? complExpr)*  adjacency = implicit AND
+ *   complExpr := primary PRIME*
+ *   primary   := LPAREN condExpr RPAREN | OVERLINE_OPEN condExpr RBRACE
+ *                | ATOM | EMPTY | UNIVERSE
+ *
+ * Nodes: { type: 'ATOM', name }, { type: 'EMPTY' }, { type: 'UNIVERSE' },
+ * { type: 'COMPLEMENT', arg }, { type: 'UNION' | 'INTERSECT', args },
+ * { type: 'COND', arg, given }.
+ */
 
-// ---------- TOKENIZER ----------
-function tokenize(src) {
-  const toks = [];
-  let i = 0;
-  const isLetter = c => /[A-Za-z]/.test(c);
-  const isDigit = c => /[0-9]/.test(c);
-  while (i < src.length) {
-    const c = src[i];
-    if (/\s/.test(c)) {
-       i++;
-       continue;
-    }
-    if (c === '\\') {
-      const rest = src.slice(i);
-      const cmds = [
-        ['\\cup', 'UNION'], ['\\cap', 'INTERSECT'], ['\\setminus', 'DIFF'],
-        ['\\overline{', 'OVERLINE_OPEN'], ['\\emptyset', 'EMPTY'], ['\\varnothing', 'EMPTY'],
-        ['\\Omega', 'UNIVERSE'], ['\\mid', 'PIPE'], ['\\vert', 'PIPE'],
-        ['\\left(', 'LPAREN'], ['\\right)', 'RPAREN'],
-        ['\\left|', 'PIPE'], ['\\right|', 'PIPE'],
-        ['\\bar{', 'OVERLINE_OPEN'],
-      ];
-      let matched = false;
-      for (const [pat, type] of cmds) {
-        if (rest.startsWith(pat)) {
-           toks.push({ type });
-           i += pat.length;
-           matched = true;
-           break;
-        }
-      }
-      if (matched) continue;
-      const named = rest.match(/^\\([A-Za-z]+)/);
-      if (named) {
-        // layout-only commands change nothing about the meaning
-        if (['left', 'right', 'displaystyle', 'textstyle', 'quad', 'qquad', 'big', 'Big', 'bigl', 'bigr', 'Bigl', 'Bigr'].includes(named[1])) { i += named[0].length; continue; }
-        throw new Error('Lỗi cú pháp: lệnh LaTeX \\' + named[1] + ' chưa được hỗ trợ.');
-      }
-      if (/^\\[,;:! ]/.test(rest) && rest[1] !== ' ') {
-         i += 2;
-         continue;
-      }   // LaTeX spacing
-      toks.push({ type: 'DIFF' });                                              // a bare "\" is set difference
-      i++;
-      continue;
-    }
-    if (c === '{') {
-       toks.push({ type: 'LBRACE' });
-       i++;
-       continue;
-    }
-    if (c === '}') {
-       toks.push({ type: 'RBRACE' });
-       i++;
-       continue;
-    }
-    if (c === '(') {
-       toks.push({ type: 'LPAREN' });
-       i++;
-       continue;
-    }
-    if (c === ')') {
-       toks.push({ type: 'RPAREN' });
-       i++;
-       continue;
-    }
-    if (c === "'") {
-       toks.push({ type: 'PRIME' });
-       i++;
-       continue;
-    }
-    if (c === '^') {
-      let j = i + 1;
-      if (src[j] === '{') {
-        j++;
-        let inner = '';
-        while (j < src.length && src[j] !== '}') {
-           inner += src[j];
-           j++;
-        }
-        j++;
-        if (inner.trim() === 'c' || inner.trim() === 'C') {
-           toks.push({ type: 'PRIME' });
-           i = j;
-           continue;
-        }
-      } else if (src[j] === 'c' || src[j] === 'C') {
-        toks.push({ type: 'PRIME' });
-         i = j + 1;
-         continue;
-      }
-      throw new Error('Lỗi cú pháp: dấu ^ chỉ dùng cho phần bù ^c hoặc ^{c}.');
-    }
-    if (c === '$') {
-       i++;
-       continue;
-    } // LaTeX math delimiters
-    if (c === '∪' || c === '⋃') {
-       toks.push({ type: 'UNION' });
-       i++;
-       continue;
-    }
-    if (c === '∖') {
-       toks.push({ type: 'DIFF' });
-       i++;
-       continue;
-    }
-    if (c === '′' || c === '’') {
-       toks.push({ type: 'PRIME' });
-       i++;
-       continue;
-    }
-    if (c === '∣') {
-       toks.push({ type: 'PIPE' });
-       i++;
-       continue;
-    }
-    if (c === '∩' || c === '⋂') {
-       toks.push({ type: 'INTERSECT' });
-       i++;
-       continue;
-    }
-    if (c === '∅') {
-       toks.push({ type: 'EMPTY' });
-       i++;
-       continue;
-    }
-    if (c === 'Ω') {
-       toks.push({ type: 'UNIVERSE' });
-       i++;
-       continue;
-    }
-    if (c === '\u0027') {
-       toks.push({ type: 'PRIME' });
-       i++;
-       continue;
-    }
-    if (c === '|') {
-       toks.push({ type: 'PIPE' });
-       i++;
-       continue;
-    }
-    if (c === ',') {
-       toks.push({ type: 'COMMA' });
-       i++;
-       continue;
-    }
-    if (c === '=') {
-       toks.push({ type: 'EQUALS' });
-       i++;
-       continue;
-    }
-    if (c === '%') {
-       toks.push({ type: 'PERCENT' });
-       i++;
-       continue;
-    }
-    if (isDigit(c) || (c === '.' && isDigit(src[i + 1]))) {
-      let j = i, s = '';
-      while (j < src.length && (isDigit(src[j]) || src[j] === '.')) {
-         s += src[j];
-         j++;
-      }
-      toks.push({ type: 'NUMBER', value: parseFloat(s) });
-      i = j;
-      continue;
-    }
-    if (isLetter(c)) {
-      let j = i, s = '';
-      while (j < src.length && isLetter(src[j])) {
-         s += src[j];
-         j++;
-      }
-      if (s === 'U' || s === 'u') {
-         toks.push({ type: 'UNION' });
-         i = j;
-         continue;
-      }
-      // A capital "N" standing alone between two operands ("A N B") is the
-      // usual way to type the intersection sign in capitals; but "N" can also
-      // just be a set's name, so it only counts as the operator when there is
-      // an operand on both sides -- "P(N)" and "P(A N)" keep it as a name.
-      if (s === 'N') {
-        const last = toks[toks.length - 1];
-        const operandBefore = last && ['ATOM', 'RPAREN', 'PRIME', 'RBRACE', 'EMPTY', 'UNIVERSE'].includes(last.type);
-        const after = src.slice(j).match(/^\s*(\S)/);
-        const operandAfter = after && /[A-Za-z(\\∅Ω]/.test(after[1]);
-        if (operandBefore && operandAfter) {
-           toks.push({ type: 'INTERSECT' });
-           i = j;
-           continue;
-        }
-      }
-      if (s === 'n') {
-         toks.push({ type: 'INTERSECT' });
-         i = j;
-         continue;
-      }
-      if (s === 'P') {
-         toks.push({ type: 'PFUNC' });
-         i = j;
-         continue;
-      }
-      if (s.toLowerCase() === 'cup') {
-         toks.push({ type: 'UNION' });
-         i = j;
-         continue;
-      }
-      if (s.toLowerCase() === 'cap') {
-         toks.push({ type: 'INTERSECT' });
-         i = j;
-         continue;
-      }
-      if (s === 'omega' || s === 'Omega') {
-         toks.push({ type: 'UNIVERSE' });
-         i = j;
-         continue;
-      }
-      let k = j;
-      while (k < src.length && isDigit(src[k])) { k++; }
-      const trailingDigits = src.slice(j, k);
-      // A run of several letters that isn't one of the keywords above is
-      // read as several one-letter sets with an *implicit* intersection
-      // between them -- "AB" means A∩B, the common textbook shorthand
-      // "P(AB)" for P(A∩B). Only the last letter absorbs any trailing
-      // digits, so "B1" still names one set, not "B" intersected with "1".
-      //
-      // "U"/"u" (union) and "n" (intersection) are reserved operators, not set
-      // names, and that has to hold *inside* a run too: text with no spaces
-      // -- which is what OCR always produces, since a gap between glyphs
-      // leaves no ink to recognize -- turns "D U A" into "DUA", and that
-      // must still read as D ∪ A rather than as three sets D, U and A.
-      let prevWasAtom = false;
-      for (let idx = i; idx < j; idx++) {
-        const letter = src[idx];
-        if (letter === 'U' || letter === 'u') {
-           toks.push({ type: 'UNION' });
-           prevWasAtom = false;
-           continue;
-        }
-        if (letter === 'n') {
-           toks.push({ type: 'INTERSECT' });
-           prevWasAtom = false;
-           continue;
-        }
-        if (prevWasAtom) toks.push({ type: 'INTERSECT' });
-        const isLast = idx === j - 1;
-        toks.push({ type: 'ATOM', name: letter + (isLast ? trailingDigits : '') });
-        prevWasAtom = true;
-      }
-      i = k;
-      continue;
-    }
-    // Anything else is a symbol this tool does not understand. Quietly
-    // skipping it used to turn "A|~B" into "A|B" and "A + B" into A∩B --
-    // a different problem solved without a word -- so say so instead.
-    const hints = {
-      '+': 'dùng U (hoặc ∪) cho phép hợp', '&': 'dùng n (hoặc ∩) cho phép giao', '*': 'dùng n (hoặc ∩) cho phép giao',
-      '×': 'dùng n (hoặc ∩) cho phép giao', '·': 'dùng n (hoặc ∩) cho phép giao', '-': "dùng \\ cho hiệu A \\ B, hoặc A n B'",
-      '~': "dùng dấu ' sau tên tập cho phần bù, ví dụ B'", '!': "dùng dấu ' sau tên tập cho phần bù", '¬': "dùng dấu ' sau tên tập cho phần bù",
-      '[': 'dùng ngoặc tròn ( )', ']': 'dùng ngoặc tròn ( )', '/': 'phân số chỉ dùng ở ô giá trị, ví dụ 3/8',
-    };
-    throw new Error('Lỗi cú pháp: ký tự "' + c + '" không được hỗ trợ' + (hints[c] ? ' — ' + hints[c] : '') + '.');
-  }
-  return toks;
+const SYMBOL_TOKENS = new Map([
+  ['{', 'LBRACE'],
+  ['}', 'RBRACE'],
+  ['(', 'LPAREN'],
+  [')', 'RPAREN'],
+  ["'", 'PRIME'],
+  ['\u2032', 'PRIME'],
+  ['\u2019', 'PRIME'],
+  ['\u222A', 'UNION'],
+  ['\u22C3', 'UNION'],
+  ['\u2216', 'DIFF'],
+  ['\u2223', 'PIPE'],
+  ['|', 'PIPE'],
+  ['\u2229', 'INTERSECT'],
+  ['\u22C2', 'INTERSECT'],
+  ['\u2205', 'EMPTY'],
+  ['\u03A9', 'UNIVERSE'],
+  [',', 'COMMA'],
+  ['=', 'EQUALS'],
+  ['%', 'PERCENT'],
+]);
+
+const LATEX_COMMANDS = [
+  ['\\cup', 'UNION'],
+  ['\\cap', 'INTERSECT'],
+  ['\\setminus', 'DIFF'],
+  ['\\overline{', 'OVERLINE_OPEN'],
+  ['\\emptyset', 'EMPTY'],
+  ['\\varnothing', 'EMPTY'],
+  ['\\Omega', 'UNIVERSE'],
+  ['\\mid', 'PIPE'],
+  ['\\vert', 'PIPE'],
+  ['\\left(', 'LPAREN'],
+  ['\\right)', 'RPAREN'],
+  ['\\left|', 'PIPE'],
+  ['\\right|', 'PIPE'],
+  ['\\bar{', 'OVERLINE_OPEN'],
+];
+
+// layout-only commands change nothing about the meaning
+const LAYOUT_COMMANDS = new Set([
+  'left', 'right', 'displaystyle', 'textstyle', 'quad', 'qquad',
+  'big', 'Big', 'bigl', 'bigr', 'Bigl', 'Bigr',
+]);
+
+const HINT_INTERSECT = 'dùng n (hoặc ∩) cho phép giao';
+const HINT_COMPLEMENT = "dùng dấu ' sau tên tập cho phần bù";
+const HINT_PARENTHESES = 'dùng ngoặc tròn ( )';
+
+// Anything else is a symbol this tool does not understand. Quietly skipping it
+// used to turn "A|~B" into "A|B" and "A + B" into an intersection, a different
+// problem solved without a word, so it is reported with a hint instead.
+const UNSUPPORTED_HINTS = {
+  '+': 'dùng U (hoặc ∪) cho phép hợp',
+  '&': HINT_INTERSECT,
+  '*': HINT_INTERSECT,
+  '\u00D7': HINT_INTERSECT,
+  '\u00B7': HINT_INTERSECT,
+  '-': "dùng \\ cho hiệu A \\ B, hoặc A n B'",
+  '~': "dùng dấu ' sau tên tập cho phần bù, ví dụ B'",
+  '!': HINT_COMPLEMENT,
+  '\u00AC': HINT_COMPLEMENT,
+  '[': HINT_PARENTHESES,
+  ']': HINT_PARENTHESES,
+  '/': 'phân số chỉ dùng ở ô giá trị, ví dụ 3/8',
+};
+
+const OPERAND_END_TOKENS = new Set([
+  'ATOM', 'RPAREN', 'PRIME', 'RBRACE', 'EMPTY', 'UNIVERSE',
+]);
+const OPERAND_START = /[A-Za-z(\\\u2205\u03A9]/;
+const PRIMARY_START_TOKENS = new Set([
+  'ATOM', 'LPAREN', 'OVERLINE_OPEN', 'EMPTY', 'UNIVERSE',
+]);
+
+const LETTER = /[A-Za-z]/;
+const DIGIT = /[0-9]/;
+
+/**
+ * Tells whether a character is an ASCII letter.
+ * @param {string|undefined} character - a single character
+ * @returns {boolean} true for A-Z and a-z
+ */
+function isLetter(character) {
+  return character !== undefined && LETTER.test(character);
 }
 
-// ---------- PARSER ----------
-// Grammar, lowest to highest precedence:
-//   condExpr  := unionExpr (PIPE unionExpr)?
-//   unionExpr := interExpr (UNION interExpr)*
-//   interExpr := complExpr ((INTERSECT | DIFF)? complExpr)*   // adjacency = implicit ∩
-//   complExpr := primary PRIME*
-//   primary   := LPAREN condExpr RPAREN | OVERLINE_OPEN condExpr RBRACE | ATOM | EMPTY | UNIVERSE
-//
-// There used to be two near-identical copies of this (one reading a string,
-// one reading an already-sliced token array); every fix had to be made twice
-// and the copies drifted. This is the single implementation both go through.
-function parseTokens(toks, where) {
-  where = where || '';
-  let pos = 0;
-  const peek = () => toks[pos];
-  const next = () => toks[pos++];
-  const fail = msg => { throw new Error('Lỗi cú pháp' + where + ': ' + msg); };
-  const startsPrimary = t => !!t && (t.type === 'ATOM' || t.type === 'LPAREN' || t.type === 'OVERLINE_OPEN' || t.type === 'EMPTY' || t.type === 'UNIVERSE');
-  function expect(type) {
-    if (!peek() || peek().type !== type) fail('mong đợi ' + type + ' nhưng gặp ' + (peek() ? peek().type : 'EOF'));
-    return next();
-  }
-  function parsePrimary() {
-    const t = peek();
-    if (!t) fail('biểu thức kết thúc bất ngờ');
-    if (t.type === 'LPAREN') {
-       next();
-       const e = parseCond();
-       expect('RPAREN');
-       return e;
-    }
-    if (t.type === 'OVERLINE_OPEN') {
-       next();
-       const e = parseCond();
-       expect('RBRACE');
-       return { type: 'COMPLEMENT', arg: e };
-    }
-    if (t.type === 'ATOM') {
-       next();
-       return { type: 'ATOM', name: t.name };
-    }
-    if (t.type === 'EMPTY') {
-       next();
-       return { type: 'EMPTY' };
-    }
-    if (t.type === 'UNIVERSE') {
-       next();
-       return { type: 'UNIVERSE' };
-    }
-    return fail('không nhận diện được token ' + t.type);
-  }
-  function parseComplement() {
-    let node = parsePrimary();
-    while (peek() && peek().type === 'PRIME') {
-       next();
-       node = { type: 'COMPLEMENT', arg: node };
-    }
-    return node;
-  }
-  function parseInter() {
-    let node = parseComplement();
-    // Adjacency with no operator also means ∩. The tokenizer already puts an
-    // explicit INTERSECT between letters in one unbroken run ("AB" -> A, ∩, B),
-    // but a prime breaks that run ("BC'D": C' ends it, so D starts a fresh one
-    // with nothing between them at the token level); without this the
-    // implicit intersection would stop dead after the complemented letter and
-    // leave D dangling.
-    while (peek() && (peek().type === 'INTERSECT' || peek().type === 'DIFF' || startsPrimary(peek()))) {
-      if (peek().type === 'INTERSECT' || peek().type === 'DIFF') {
-        const op = next().type;
-        const rhs = parseComplement();
-        node = op === 'DIFF'
-          ? { type: 'INTERSECT', args: [node, { type: 'COMPLEMENT', arg: rhs }] }
-          : { type: 'INTERSECT', args: [node, rhs] };
-      } else {
-        node = { type: 'INTERSECT', args: [node, parseComplement()] };
-      }
-    }
-    return node;
-  }
-  function parseUnion() {
-    let node = parseInter();
-    while (peek() && peek().type === 'UNION') { next(); node = { type: 'UNION', args: [node, parseInter()] }; }
-    return node;
-  }
-  function parseCond() {
-    let node = parseUnion();
-    if (peek() && peek().type === 'PIPE') { next(); node = { type: 'COND', arg: node, given: parseUnion() }; }
-    return node;
-  }
-  const node = parseCond();
-  if (pos !== toks.length) fail('còn dư ký hiệu chưa xử lý hết');
-  return node;
+/**
+ * Tells whether a character is an ASCII digit.
+ * @param {string|undefined} character - a single character
+ * @returns {boolean} true for 0-9
+ */
+function isDigit(character) {
+  return character !== undefined && DIGIT.test(character);
 }
 
-function parseExpression(str) { return parseTokens(tokenize(str), ''); }
-function parseCondExprFromTokens(tokSlice) { return parseTokens(tokSlice, ' trong P(...)'); }
+/**
+ * Turns the text of an expression into tokens.
+ */
+class Tokenizer {
+  /**
+   * @param {string} source - the expression text
+   */
+  constructor(source) {
+    this.source = source;
+    this.position = 0;
+    this.tokens = [];
+  }
 
-// Accepts "P(...)" or a bare set expression. Whatever follows the closing
-// parenthesis of P(...) is an error, not something to quietly drop -- "P(A) U B"
-// or "P(A)=0.6" would otherwise silently be answered as just P(A).
-function parseQuery(str) {
-  const toks = tokenize(str);
-  if (!toks.length || toks[0].type !== 'PFUNC') {
-    return { type: 'PROBWRAP', arg: parseExpression(str) };
-  }
-  if (toks[1] && toks[1].type === 'LPAREN') {
-    let depth = 0, start = -1, end = -1;
-    for (let k = 1; k < toks.length; k++) {
-      if (toks[k].type === 'LPAREN') {
-         if (depth === 0) start = k;
-         depth++;
-      }
-      else if (toks[k].type === 'RPAREN') {
-         depth--;
-         if (depth === 0) {
-            end = k;
-            break;
-         }
-      }
+  /**
+   * Reads the whole text.
+   * @returns {Array<object>} tokens: { type, name? , value? }
+   */
+  run() {
+    while (this.position < this.source.length) {
+      this.readNext();
     }
-    if (start === -1 || end === -1) throw new Error('Lỗi cú pháp: thiếu dấu ngoặc trong P(...)');
-    if (end !== toks.length - 1) throw new Error('Lỗi cú pháp: còn dư ký hiệu sau dấu ngoặc đóng của P(...)');
-    return { type: 'PROBWRAP', arg: parseCondExprFromTokens(toks.slice(start + 1, end)) };
+    return this.tokens;
   }
-  throw new Error('Lỗi cú pháp: cần dạng P(...)');
+
+  push(type, length) {
+    this.tokens.push({ type });
+    this.position += length;
+  }
+
+  readNext() {
+    const character = this.source[this.position];
+    if (/\s/.test(character) || character === '$') {
+      this.position += 1;
+    } else if (character === '\\') {
+      this.readBackslash();
+    } else if (character === '^') {
+      this.readCaret();
+    } else if (SYMBOL_TOKENS.has(character)) {
+      this.push(SYMBOL_TOKENS.get(character), 1);
+    } else if (isDigit(character) || this.startsDecimalPoint(character)) {
+      this.readNumber();
+    } else if (isLetter(character)) {
+      this.readLetters();
+    } else {
+      this.failUnsupported(character);
+    }
+  }
+
+  startsDecimalPoint(character) {
+    return character === '.' && isDigit(this.source[this.position + 1]);
+  }
+
+  /**
+   * Reads a LaTeX command, a spacing command, or a bare backslash (set
+   * difference).
+   * @returns {void}
+   */
+  readBackslash() {
+    const rest = this.source.slice(this.position);
+    const command = LATEX_COMMANDS.find(([text]) => rest.startsWith(text));
+    if (command) {
+      this.push(command[1], command[0].length);
+      return;
+    }
+    const named = rest.match(/^\\([A-Za-z]+)/);
+    if (named) {
+      this.skipLayoutCommand(named);
+      return;
+    }
+    if (/^\\[,;:!]/.test(rest)) {
+      this.position += 2;
+      return;
+    }
+    this.push('DIFF', 1);
+  }
+
+  skipLayoutCommand(named) {
+    if (!LAYOUT_COMMANDS.has(named[1])) {
+      throw new Error(`Lỗi cú pháp: lệnh LaTeX \\${named[1]} chưa được hỗ trợ.`);
+    }
+    this.position += named[0].length;
+  }
+
+  /**
+   * Reads the complement written as ^c or ^{c}.
+   * @returns {void}
+   */
+  readCaret() {
+    const after = this.position + 1;
+    const next = this.source[after];
+    if (next === '{') {
+      const close = this.source.indexOf('}', after);
+      const end = close === -1 ? this.source.length : close;
+      const inner = this.source.slice(after + 1, end).trim();
+      if (inner === 'c' || inner === 'C') {
+        this.push('PRIME', end + 1 - this.position);
+        return;
+      }
+    } else if (next === 'c' || next === 'C') {
+      this.push('PRIME', 2);
+      return;
+    }
+    throw new Error('Lỗi cú pháp: dấu ^ chỉ dùng cho phần bù ^c hoặc ^{c}.');
+  }
+
+  readNumber() {
+    const text = this.source.slice(this.position).match(/^[0-9.]*/)[0];
+    this.tokens.push({ type: 'NUMBER', value: parseFloat(text) });
+    this.position += text.length;
+  }
+
+  /**
+   * Whether a capital N is the intersection sign: only between two operands,
+   * so "A N B" is an intersection while "P(N)" and "P(A N)" keep N as a name.
+   * @param {number} end - index just after the N
+   * @returns {boolean} true when N acts as an operator
+   */
+  nIsIntersection(end) {
+    const last = this.tokens[this.tokens.length - 1];
+    const hasOperandBefore = last !== undefined && OPERAND_END_TOKENS.has(last.type);
+    const after = this.source.slice(end).match(/^\s*(\S)/);
+    const hasOperandAfter = after !== null && OPERAND_START.test(after[1]);
+    return hasOperandBefore && hasOperandAfter;
+  }
+
+  /**
+   * The token for a run of letters that is a keyword by itself, if it is one.
+   * @param {string} run - the letters
+   * @param {number} end - index just after the run
+   * @returns {string|null} token type, or null when the run is not a keyword
+   */
+  keywordType(run, end) {
+    if (run === 'U' || run === 'u') {
+      return 'UNION';
+    }
+    if (run === 'N' && this.nIsIntersection(end)) {
+      return 'INTERSECT';
+    }
+    const lower = run.toLowerCase();
+    const keywords = { n: 'INTERSECT', cup: 'UNION', cap: 'INTERSECT' };
+    if (run === 'n' || lower === 'cup' || lower === 'cap') {
+      return keywords[lower];
+    }
+    if (run === 'P') {
+      return 'PFUNC';
+    }
+    return run === 'omega' || run === 'Omega' ? 'UNIVERSE' : null;
+  }
+
+  readLetters() {
+    const run = this.source.slice(this.position).match(/^[A-Za-z]+/)[0];
+    const end = this.position + run.length;
+    const keyword = this.keywordType(run, end);
+    if (keyword) {
+      this.tokens.push({ type: keyword });
+      this.position = end;
+      return;
+    }
+    this.readLetterRun(run, end);
+  }
+
+  /**
+   * A run of letters that is not a keyword is several one-letter sets with an
+   * implicit intersection between them: "AB" is A and B, the textbook
+   * shorthand "P(AB)". Only the last letter takes trailing digits, so "B1" is
+   * one set. U/u (union) and n (intersection) stay operators inside a run,
+   * because text with no spaces (all OCR gives) turns "D U A" into "DUA", which
+   * must still read as D union A.
+   * @param {string} run - the letters
+   * @param {number} end - index just after the letters
+   * @returns {void}
+   */
+  readLetterRun(run, end) {
+    const digits = this.source.slice(end).match(/^[0-9]*/)[0];
+    let previousWasAtom = false;
+    [...run].forEach((letter, index) => {
+      if (letter === 'U' || letter === 'u' || letter === 'n') {
+        this.tokens.push({ type: letter === 'n' ? 'INTERSECT' : 'UNION' });
+        previousWasAtom = false;
+        return;
+      }
+      if (previousWasAtom) {
+        this.tokens.push({ type: 'INTERSECT' });
+      }
+      const suffix = index === run.length - 1 ? digits : '';
+      this.tokens.push({ type: 'ATOM', name: letter + suffix });
+      previousWasAtom = true;
+    });
+    this.position = end + digits.length;
+  }
+
+  failUnsupported(character) {
+    const hint = UNSUPPORTED_HINTS[character];
+    const advice = hint ? ` — ${hint}` : '';
+    throw new Error(`Lỗi cú pháp: ký tự "${character}" không được hỗ trợ${advice}.`);
+  }
+}
+
+/**
+ * Splits an expression into tokens.
+ * @param {string} source - expression text
+ * @returns {Array<object>} tokens
+ */
+function tokenize(source) {
+  return new Tokenizer(source).run();
+}
+
+/**
+ * Recursive-descent parser over a token list.
+ */
+class TokenParser {
+  /**
+   * @param {Array<object>} tokens - from tokenize
+   * @param {string} where - text added to error messages, such as " trong P(...)"
+   */
+  constructor(tokens, where) {
+    this.tokens = tokens;
+    this.where = where;
+    this.position = 0;
+  }
+
+  peek() {
+    return this.tokens[this.position];
+  }
+
+  next() {
+    const token = this.tokens[this.position];
+    this.position += 1;
+    return token;
+  }
+
+  peekIs(...types) {
+    const token = this.peek();
+    return token !== undefined && types.includes(token.type);
+  }
+
+  fail(message) {
+    throw new Error(`Lỗi cú pháp${this.where}: ${message}`);
+  }
+
+  expect(type) {
+    if (!this.peekIs(type)) {
+      const found = this.peek() ? this.peek().type : 'EOF';
+      this.fail(`mong đợi ${type} nhưng gặp ${found}`);
+    }
+    return this.next();
+  }
+
+  parsePrimary() {
+    const token = this.peek();
+    if (!token) {
+      this.fail('biểu thức kết thúc bất ngờ');
+    }
+    this.next();
+    switch (token.type) {
+      case 'LPAREN':
+        return this.parseGroup('RPAREN', (inner) => inner);
+      case 'OVERLINE_OPEN':
+        return this.parseGroup('RBRACE', (inner) => ({ type: 'COMPLEMENT', arg: inner }));
+      case 'ATOM':
+        return { type: 'ATOM', name: token.name };
+      case 'EMPTY':
+        return { type: 'EMPTY' };
+      case 'UNIVERSE':
+        return { type: 'UNIVERSE' };
+      default:
+        return this.fail(`không nhận diện được token ${token.type}`);
+    }
+  }
+
+  parseGroup(closing, wrap) {
+    const inner = this.parseCondition();
+    this.expect(closing);
+    return wrap(inner);
+  }
+
+  parseComplement() {
+    let node = this.parsePrimary();
+    while (this.peekIs('PRIME')) {
+      this.next();
+      node = { type: 'COMPLEMENT', arg: node };
+    }
+    return node;
+  }
+
+  /**
+   * Adjacency with no operator also means intersection. The tokenizer already
+   * puts an explicit INTERSECT between letters in one unbroken run, but a
+   * prime breaks that run ("BC'D": C' ends it, D starts a new one), so the
+   * parser must accept adjacency as well or D would be left dangling.
+   * @returns {object} node
+   */
+  parseIntersection() {
+    let node = this.parseComplement();
+    while (this.peekIs('INTERSECT', 'DIFF') || this.startsPrimary()) {
+      node = this.combineIntersection(node);
+    }
+    return node;
+  }
+
+  startsPrimary() {
+    const token = this.peek();
+    return token !== undefined && PRIMARY_START_TOKENS.has(token.type);
+  }
+
+  combineIntersection(left) {
+    if (!this.peekIs('INTERSECT', 'DIFF')) {
+      return { type: 'INTERSECT', args: [left, this.parseComplement()] };
+    }
+    const operator = this.next().type;
+    const right = this.parseComplement();
+    const operand = operator === 'DIFF' ? { type: 'COMPLEMENT', arg: right } : right;
+    return { type: 'INTERSECT', args: [left, operand] };
+  }
+
+  parseUnion() {
+    let node = this.parseIntersection();
+    while (this.peekIs('UNION')) {
+      this.next();
+      node = { type: 'UNION', args: [node, this.parseIntersection()] };
+    }
+    return node;
+  }
+
+  parseCondition() {
+    const node = this.parseUnion();
+    if (!this.peekIs('PIPE')) {
+      return node;
+    }
+    this.next();
+    return { type: 'COND', arg: node, given: this.parseUnion() };
+  }
+
+  parseAll() {
+    const node = this.parseCondition();
+    if (this.position !== this.tokens.length) {
+      this.fail('còn dư ký hiệu chưa xử lý hết');
+    }
+    return node;
+  }
+}
+
+/**
+ * Parses a token list. The one implementation behind every entry point (there
+ * used to be two near-identical copies that drifted apart).
+ * @param {Array<object>} tokens - from tokenize
+ * @param {string} [where] - text added to error messages
+ * @returns {object} expression node
+ */
+function parseTokens(tokens, where) {
+  return new TokenParser(tokens, where || '').parseAll();
+}
+
+/**
+ * Parses a bare set expression.
+ * @param {string} text - expression text
+ * @returns {object} expression node
+ */
+function parseExpression(text) {
+  return parseTokens(tokenize(text), '');
+}
+
+/**
+ * Parses the inside of P(...).
+ * @param {Array<object>} tokenSlice - tokens between the parentheses
+ * @returns {object} expression node
+ */
+function parseCondExprFromTokens(tokenSlice) {
+  return parseTokens(tokenSlice, ' trong P(...)');
+}
+
+/**
+ * How a token changes the parenthesis depth.
+ * @param {{type: string}} token - a token
+ * @returns {number} +1 for an opening parenthesis, -1 for a closing one, else 0
+ */
+function parenthesisDelta(token) {
+  if (token.type === 'LPAREN') {
+    return 1;
+  }
+  return token.type === 'RPAREN' ? -1 : 0;
+}
+
+/**
+ * Finds the parenthesis that closes the one right after P.
+ * @param {Array<object>} tokens - the whole token list; tokens[1] is the "("
+ * @returns {{start: number, end: number}} token positions of the pair
+ */
+function findProbabilityParentheses(tokens) {
+  const start = 1;
+  let depth = 0;
+  for (let index = start; index < tokens.length; index += 1) {
+    depth += parenthesisDelta(tokens[index]);
+    if (depth === 0) {
+      return { start, end: index };
+    }
+  }
+  throw new Error('Lỗi cú pháp: thiếu dấu ngoặc trong P(...)');
+}
+
+/**
+ * Accepts "P(...)" or a bare set expression. Whatever follows the closing
+ * parenthesis of P(...) is an error, not something to drop quietly: "P(A) U B"
+ * or "P(A)=0.6" would otherwise be answered as just P(A).
+ * @param {string} text - the query text
+ * @returns {{type: string, arg: object}} PROBWRAP node holding the expression
+ */
+function parseQuery(text) {
+  const tokens = tokenize(text);
+  if (tokens.length === 0 || tokens[0].type !== 'PFUNC') {
+    return { type: 'PROBWRAP', arg: parseExpression(text) };
+  }
+  if (!tokens[1] || tokens[1].type !== 'LPAREN') {
+    throw new Error('Lỗi cú pháp: cần dạng P(...)');
+  }
+  const { start, end } = findProbabilityParentheses(tokens);
+  if (end !== tokens.length - 1) {
+    throw new Error('Lỗi cú pháp: còn dư ký hiệu sau dấu ngoặc đóng của P(...)');
+  }
+  return { type: 'PROBWRAP', arg: parseCondExprFromTokens(tokens.slice(start + 1, end)) };
 }
