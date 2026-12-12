@@ -1,23 +1,52 @@
-// The modules in js/ are classic browser scripts that share one global
-// scope (so the page works straight from file:// with no bundler). To test
-// them in Node, evaluate them in that same order inside a single function
-// scope and hand back every top-level function/const they declare.
+/**
+ * Loads the browser modules of js/ for tests.
+ *
+ * The modules are classic browser scripts that share one global scope (so the
+ * page works straight from file:// with no bundler). To test them in Node they
+ * are evaluated in that same order inside one function scope, and every
+ * top-level function, class and const they declare is handed back.
+ *
+ * vm.Script runs the code in this realm, so arrays and objects it creates are
+ * the same kind as the tests' own (strict deepEqual works across the boundary).
+ */
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 
 const ROOT = path.join(__dirname, '..', '..');
-const ORDER = ['parser', 'algebra', 'solver', 'linear', 'venn', 'engine', 'export', 'practice', 'ocr'];
+const ORDER = [
+  'parser', 'algebra', 'solver', 'simplex', 'linear', 'venn', 'engine', 'export',
+  'rational', 'grading', 'practice', 'ocr',
+];
+const TOP_LEVEL_NAME = /^(?:function\s+(\w+)|class\s+(\w+)|(?:const|let)\s+(\w+))/gm;
 
-function loadModules(files) {
-  files = files || ORDER;
-  const code = files
-    .filter(f => fs.existsSync(path.join(ROOT, 'js', f + '.js')))
-    .map(f => fs.readFileSync(path.join(ROOT, 'js', f + '.js'), 'utf-8'))
-    .join('\n;\n');
+/**
+ * Collects the names declared at the top level of some source code.
+ * @param {string} code - JavaScript source
+ * @returns {Array<string>} names, without repeats
+ */
+function topLevelNames(code) {
   const names = new Set();
-  for (const m of code.matchAll(/^(?:function\s+(\w+)|(?:const|let)\s+(\w+))/gm)) names.add(m[1] || m[2]);
-  // eslint-disable-next-line no-new-func
-  const factory = new Function('document', code + '\nreturn {' + [...names].join(',') + '};');
+  for (const match of code.matchAll(TOP_LEVEL_NAME)) {
+    names.add(match[1] || match[2] || match[3]);
+  }
+  return [...names];
+}
+
+/**
+ * Evaluates the modules and returns everything they declare.
+ * @param {Array<string>} [files] - module names, without ".js"
+ * @returns {object} name to value, for every top-level declaration
+ */
+function loadModules(files) {
+  const wanted = files || ORDER;
+  const code = wanted
+    .filter((name) => fs.existsSync(path.join(ROOT, 'js', `${name}.js`)))
+    .map((name) => fs.readFileSync(path.join(ROOT, 'js', `${name}.js`), 'utf-8'))
+    .join('\n;\n');
+  const exported = topLevelNames(code).join(', ');
+  const source = `(function (document) {\n${code}\nreturn { ${exported} };\n})`;
+  const factory = new vm.Script(source, { filename: 'js-modules.js' }).runInThisContext();
   return factory(undefined);
 }
 
