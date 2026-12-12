@@ -134,7 +134,7 @@ input.mono, textarea.mono { font-family: var(--font-mono); font-size: 15px; }
 .field label, .field-label { display: block; font-size: 0.82rem; font-weight: 600; color: var(--text-dim); margin-bottom: 5px; }
 .hint { margin: 8px 0 0; color: var(--text-dim); font-size: 0.86rem; line-height: 1.5; text-wrap: pretty; }
 .hint-center { text-align: center; margin-top: 8px; }
-.field-error { margin: 0; color: var(--danger); font-size: 0.88rem; line-height: 1.45; }
+.field-error, .chip-new-error { margin: 0; color: var(--danger); font-size: 0.88rem; line-height: 1.45; }
 .status { margin: 8px 0 0; color: var(--text-dim); font-size: 0.9rem; min-height: 1.2em; }
 
 .btn, .btn-primary {
@@ -186,7 +186,7 @@ input.mono, textarea.mono { font-family: var(--font-mono); font-size: 15px; }
   padding: 6px 6px 6px 14px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums;
 }
 .hyp-row:last-child { border-bottom: 0; }
-.hyp-eq { min-width: 0; overflow-x: auto; overflow-y: hidden; overflow-wrap: anywhere; }
+.hyp-eq { min-width: 0; flex: 1 1 auto; overflow-x: auto; overflow-y: hidden; overflow-wrap: anywhere; }
 .hyp-remove {
   flex: none; width: 34px; height: 34px; border: 0; border-radius: 8px; background: transparent;
   color: var(--text-dim); font-size: 1.35rem; line-height: 1; cursor: pointer; touch-action: manipulation;
@@ -317,6 +317,8 @@ th { color: var(--text-dim); font-weight: 600; }
 .tbl22 th[scope="row"] { text-align: right; padding-right: 8px; }
 .tbl22 input.tbl-cell { text-align: center; min-width: 5em; }
 .practice-facts { margin: 12px 0 8px; padding-left: 1.2em; line-height: 1.9; }
+.practice-story p { margin: 8px 0; line-height: 1.6; }
+.practice-events { color: var(--text-dim); font-size: 0.92rem; }
 .practice-question { font-weight: 600; margin: 8px 0; }
 .practice-answer { margin-top: 4px; }
 .practice-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
@@ -332,3 +334,12 @@ th { color: var(--text-dim); font-weight: 600; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
 }
+
+.step-constraint { font-size: 0.92em; opacity: 0.9; padding-left: 1rem; }
+
+.chip-picker { display: grid; gap: 10px; margin: 10px 0 4px; }
+.chip-new { display: flex; gap: 8px; align-items: center; }
+.chip-new .chip-new-input { flex: 1 1 auto; min-width: 0; }
+
+.hyp-edit { flex: none; width: 34px; height: 34px; background: none; border: 0; color: var(--text-dim); cursor: pointer; padding: 4px 8px; border-radius: 6px; font-size: 1rem; line-height: 1; }
+.hyp-edit:hover, .hyp-edit:focus-visible { color: var(--accent); background: rgba(232, 196, 104, 0.12); }
