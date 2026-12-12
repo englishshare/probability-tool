@@ -3,10 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 let JSDOM, VirtualConsole, createCanvas;
-try {
-  ({ JSDOM, VirtualConsole } = require('jsdom'));
-  ({ createCanvas } = require('canvas'));
-} catch (e) { JSDOM = null; }
+try { ({ JSDOM, VirtualConsole } = require('jsdom')); ({ createCanvas } = require('canvas')); } catch (e) { JSDOM = null; }
 const skip = JSDOM ? false : 'packages "jsdom" and "canvas" not installed (run npm install)';
 
 const { loadModules } = require('./helpers/load');
@@ -28,22 +25,17 @@ async function boot(hash) {
   const vc = new VirtualConsole();
   const errors = [];
   vc.on('jsdomError', e => errors.push(e.message));
-  const dom = new JSDOM(html, { runScripts: 'dangerously', resources: 'usable', url: pathToUrl(path.join(ROOT, 'index.html')) + (hash || ''), virtualConsole: vc, pretendToBeVisual: true });
+  const dom = new JSDOM(html, { runScripts: 'dangerously', resources: 'usable', url: pathToUrl(path.join(ROOT, 'index.html')) + (hash || ''), virtualConsole: vc, pretendToBeVisual: true,
+    // the single-file build keeps its names private; this asks it to publish the few the tests use
+    beforeParse(win) { win.__XS_EXPOSE__ = true; } });
   const { window } = dom;
-  for (let i = 0; i < 60 && !(window.runSolve && window.document.querySelector('#hypothesesList .hyp-row')); i++) await wait(50);
+  for (let i = 0; i < 60 && !(window.runSolve && window.document.querySelector('#hypothesesList .hyp-row')); i++) {await wait(50);}
   const doc = window.document;
   return { dom, window, doc, errors, $: id => doc.getElementById(id) };
 }
 function pathToUrl(p) { return 'file://' + p.split(path.sep).join('/'); }
-const clickAdd = ($, expr, val) => {
-  $('hypExpr').value = expr;
-  $('hypValue').value = val;
-  $('addHypBtn').click();
-};
-const answerSrc = $ => {
-  const el = $('resultsBody').querySelector('.result-answer');
-  return el ? el.getAttribute('data-katex-src') : null;
-};
+const clickAdd = ($, expr, val) => { $('hypExpr').value = expr; $('hypValue').value = val; $('addHypBtn').click(); };
+const answerSrc = $ => { const el = $('resultsBody').querySelector('.result-answer'); return el ? el.getAttribute('data-katex-src') : null; };
 
 test('boots with the default example, ARIA tabs, an empty results state and no script errors', { skip }, async () => {
   const { $, doc, errors } = await boot();
@@ -95,36 +87,20 @@ test('value validation: range, fractions, update-in-place, garbage', { skip }, a
   const rows = () => doc.querySelectorAll('#hypothesesList .hyp-row').length;
   const err = () => ($('hypError').hidden ? '' : $('hypError').textContent);
 
-  clickAdd($, 'A', '3/8');
-  assert.equal(rows(), 1);
-  assert.equal(err(), '');
-  clickAdd($, 'B', '3 / 8');
-  assert.equal(rows(), 2);
-  clickAdd($, 'C', '0');
-  clickAdd($, 'D', '1');
-  assert.equal(rows(), 4);
-  clickAdd($, 'E', '1.5');
-  assert.match(err(), /\[0, 1\]/);
-  assert.equal(rows(), 4);
-  clickAdd($, 'E', '-0.2');
-  assert.match(err(), /\[0, 1\]/);
-  clickAdd($, 'E', '5/3');
-  assert.match(err(), /\[0, 1\]/);
-  clickAdd($, 'E', '1/0');
-  assert.match(err(), /phân số/);
-  clickAdd($, 'E', 'abc');
-  assert.match(err(), /phân số/);
-  clickAdd($, 'E', '');
-  assert.match(err(), /cả biểu thức và giá trị/);
-  clickAdd($, 'A', '0.5');
-  assert.equal(rows(), 4, 'same expression updates instead of duplicating');
+  clickAdd($, 'A', '3/8'); assert.equal(rows(), 1); assert.equal(err(), '');
+  clickAdd($, 'B', '3 / 8'); assert.equal(rows(), 2);
+  clickAdd($, 'C', '0'); clickAdd($, 'D', '1'); assert.equal(rows(), 4);
+  clickAdd($, 'E', '1.5'); assert.match(err(), /\[0, 1\]/); assert.equal(rows(), 4);
+  clickAdd($, 'E', '-0.2'); assert.match(err(), /\[0, 1\]/);
+  clickAdd($, 'E', '5/3'); assert.match(err(), /\[0, 1\]/);
+  clickAdd($, 'E', '1/0'); assert.match(err(), /phân số/);
+  clickAdd($, 'E', 'abc'); assert.match(err(), /phân số/);
+  clickAdd($, 'E', ''); assert.match(err(), /cả biểu thức và giá trị/);
+  clickAdd($, 'A', '0.5'); assert.equal(rows(), 4, 'same expression updates instead of duplicating');
   assert.match(doc.querySelector('#hypothesesList .hyp-eq').getAttribute('data-katex-src'), /0\.5$/);
   // "P(A)=0.6" typed whole into the expression box is split automatically
-  $('hypExpr').value = 'P(F)=0.6';
-  $('hypValue').value = '';
-  $('addHypBtn').click();
-  assert.equal(rows(), 5);
-  assert.equal(err(), '');
+  $('hypExpr').value = 'P(F)=0.6'; $('hypValue').value = ''; $('addHypBtn').click();
+  assert.equal(rows(), 5); assert.equal(err(), '');
 });
 
 test('contradictory facts are refused with a reason; consistent ones are accepted', { skip }, async () => {
@@ -132,19 +108,12 @@ test('contradictory facts are refused with a reason; consistent ones are accepte
   $('clearHypBtn').click();
   const rows = () => doc.querySelectorAll('#hypothesesList .hyp-row').length;
   const err = () => ($('hypError').hidden ? '' : $('hypError').textContent);
-  clickAdd($, 'A', '0.2');
-  assert.equal(rows(), 1);
-  clickAdd($, 'A n B', '0.4');
-  assert.equal(rows(), 1, 'P(A∩B) > P(A) must be refused');
-  assert.match(err(), /mâu thuẫn/);
-  assert.match(err(), /âm/);
-  clickAdd($, 'A n B', '0.1');
-  assert.equal(rows(), 2);
-  assert.equal(err(), '');
-  clickAdd($, 'A U B', '0.1');
-  assert.equal(rows(), 2, 'P(A∪B) < P(A) must be refused');
-  clickAdd($, 'B', '0.3');
-  clickAdd($, 'A U B', '0.9');
+  clickAdd($, 'A', '0.2'); assert.equal(rows(), 1);
+  clickAdd($, 'A n B', '0.4'); assert.equal(rows(), 1, 'P(A∩B) > P(A) must be refused');
+  assert.match(err(), /mâu thuẫn/); assert.match(err(), /âm/);
+  clickAdd($, 'A n B', '0.1'); assert.equal(rows(), 2); assert.equal(err(), '');
+  clickAdd($, 'A U B', '0.1'); assert.equal(rows(), 2, 'P(A∪B) < P(A) must be refused');
+  clickAdd($, 'B', '0.3'); clickAdd($, 'A U B', '0.9');
   assert.equal(rows(), 3, 'inconsistent inclusion-exclusion data must be refused');
 });
 
@@ -247,7 +216,7 @@ test('state survives a save/restore round trip (facts, declarations, inputs)', {
   window.eval('state.hypotheses = []; state.independentGroups = []; state.mutexPairs = []; state.partitions = [];');
   window.applySnapshot(snap);
   assert.equal(window.eval('state.hypotheses.length'), 7);
-  assert.deepEqual(window.eval('state.independentGroups.map(g => g.names)'), [['A', 'B']]);
+  assert.deepEqual(plain(window.eval('state.independentGroups.map(g => g.names)')), [['A', 'B']]);
   assert.deepEqual(plain(window.eval('state.partitions')), [['A', 'C'], ['B', 'D']]);
   assert.equal(window.eval("document.getElementById('exprInput').value"), 'P(A n B)');
 });
@@ -266,7 +235,7 @@ async function feedImage(env, canvas, name) {
   env.window.handleImageFile(file);
   for (let i = 0; i < 100; i++) {
     await wait(100);
-    if (env.doc.querySelector('#imgReviewArea .review-row') || /Đã nhận diện: /.test(env.$('imgStatus').textContent)) break;
+    if (env.doc.querySelector('#imgReviewArea .review-row') || /Đã nhận diện: /.test(env.$('imgStatus').textContent)) {break;}
   }
 }
 
@@ -318,10 +287,10 @@ test('every CSS variable the scripts or stylesheet use is defined in :root (an u
   const css = fs.readFileSync(path.join(ROOT, 'css', 'style.css'), 'utf-8');
   const defined = new Set([...css.match(/:root\s*\{[\s\S]*?\n\}/)[0].matchAll(/(--[a-z0-9-]+)\s*:/g)].map(m => m[1]));
   const sources = { 'css/style.css': css };
-  for (const f of fs.readdirSync(path.join(ROOT, 'js'))) sources['js/' + f] = fs.readFileSync(path.join(ROOT, 'js', f), 'utf-8');
+  for (const f of fs.readdirSync(path.join(ROOT, 'js'))) {sources['js/' + f] = fs.readFileSync(path.join(ROOT, 'js', f), 'utf-8');}
   for (const [name, text] of Object.entries(sources)) {
     // (a variable used with a fallback, e.g. var(--chip-color, red), is set per element on purpose)
-    for (const m of text.matchAll(/var\((--[a-z0-9-]+)\)/g)) assert.ok(defined.has(m[1]), `${name} uses undefined ${m[1]}`);
+    for (const m of text.matchAll(/var\((--[a-z0-9-]+)\)/g)) {assert.ok(defined.has(m[1]), `${name} uses undefined ${m[1]}`);}
   }
 });
 
@@ -405,7 +374,17 @@ test('practice dialog: a right answer (fraction or decimal) is confirmed, a wron
   assert.ok(!feedback().classList.contains('field-ok'), 'a wrong answer is not praised');
   assert.equal($('modalBackdrop').hidden, false, 'dialog stays open for another try');
 
-  type(want.answer.toFixed(4));
+  // near misses are explained and never accepted
+  const q = M.parseFractionText(want.answerExact);
+  type(`${q.numerator + 1n}/${q.denominator}`); confirmBtnOf(doc).click();
+  assert.ok(!feedback().classList.contains('field-ok'));
+  assert.match(feedback().textContent, /Gần đúng|Chưa đúng/);
+  type((want.answer + 0.0011).toFixed(4)); confirmBtnOf(doc).click();
+  assert.ok(!feedback().classList.contains('field-ok'), 'a value 0.0011 away is not the answer');
+  type('abc'); confirmBtnOf(doc).click();
+  assert.match(feedback().textContent, /Không đọc được/);
+
+  type(want.answerExact);
   confirmBtnOf(doc).click();
   assert.ok(feedback().classList.contains('field-ok'));
   assert.match(feedback().textContent, /Chính xác/);
@@ -451,7 +430,7 @@ test('end to end with the reported screenshot: image with stacked fractions -> h
   $('clearHypBtn').click();
   const buf = fs.readFileSync(path.join(ROOT, 'tests', 'fixtures', 'fractions-3-lines.png'));
   window.handleImageFile(new window.File([buf], 'fractions.png', { type: 'image/png' }));
-  for (let i = 0; i < 120 && !doc.querySelector('#imgReviewArea .review-row'); i++) await wait(100);
+  for (let i = 0; i < 120 && !doc.querySelector('#imgReviewArea .review-row'); i++) {await wait(100);}
   const rows = [...doc.querySelectorAll('#imgReviewArea .review-row')];
   assert.deepEqual(rows.map(r => r.querySelector('.line-text').value), ['P(A|B)=0.6', "P(A|B')=2/3", 'P(B)=3/4']);
   [...doc.querySelectorAll('#imgReviewArea button')].find(b => /Thêm tất cả 3/.test(b.textContent)).click();
@@ -473,4 +452,120 @@ test('2x2 dialog: row/column headings follow the names typed, and the name field
   names[1].value = 'Y'; names[1].dispatchEvent(new window.Event('input', { bubbles: true }));
   assert.deepEqual(heads(), ['trong Y', 'không trong Y', 'trong X', 'không trong X']);
   assert.equal(names.length, 2);
+});
+
+// ---------------------------------------------------------------------------
+// Third review: laws as steps, undefined conditionals, ranges, editing, security
+// ---------------------------------------------------------------------------
+
+/**
+ * Types an expression, solves it, and returns the result panel's text.
+ * @param {object} env - result of boot()
+ * @param {string} expression - query text
+ * @returns {string} text of the results panel
+ */
+function solveAndRead(env, expression) {
+  env.$('exprInput').value = expression;
+  env.$('solveBtn').click();
+  return env.$('resultsBody').textContent;
+}
+
+test('a tautology is answered with the algebra law as a step, and the query is shown as typed', { skip }, async () => {
+  const env = await boot();
+  env.$('clearHypBtn').click();
+  solveAndRead(env, "P(A U A')");
+  assert.match(answerSrc(env.$), /= 1$/);
+  const rules = [...env.doc.querySelectorAll('#resultsBody .step-rule')].map((e) => e.textContent);
+  assert.match(rules[0], /Luật phần bù/);
+  assert.match(env.doc.querySelector('#resultsBody .result-answer').getAttribute('data-katex-src'), /\\cup \\overline/);
+});
+
+test('P(A|B) with P(B) = 0 says the conditional is undefined, not that facts are missing', { skip }, async () => {
+  const env = await boot();
+  env.$('clearHypBtn').click();
+  clickAdd(env.$, 'B', '0');
+  const text = solveAndRead(env, 'P(A|B)');
+  assert.match(text, /không xác định/);
+  assert.match(text, /bằng 0/);
+  assert.doesNotMatch(text, /Chưa đủ giả thiết/);
+});
+
+test('an undetermined probability shows the exact range the facts allow', { skip }, async () => {
+  const env = await boot();
+  env.$('clearHypBtn').click();
+  clickAdd(env.$, 'A', '0.7');
+  clickAdd(env.$, 'B', '0.8');
+  const text = solveAndRead(env, 'P(A n B)');
+  assert.match(text, /Chưa đủ giả thiết/);
+  assert.match(text, /từ 0\.5 đến 0\.7/);
+});
+
+test('a hybrid solution says so and keeps the rule steps', { skip }, async () => {
+  const env = await boot();
+  env.$('clearHypBtn').click();
+  clickAdd(env.$, 'A', '0.5');
+  clickAdd(env.$, 'B', '0.6');
+  clickAdd(env.$, 'A U B', '0.8');
+  const text = solveAndRead(env, 'P(A n B)');
+  assert.match(text, /0\.3/);
+  assert.match(text, /hệ phương trình tuyến tính/);
+});
+
+test('declaration dialogs create new event names in place (a partition before any fact)', { skip }, async () => {
+  const env = await boot();
+  const { $, doc, window } = env;
+  $('clearHypBtn').click();
+  $('exprInput').value = '';
+  $('addIndepBtn').click();
+  const typeNames = (text) => {
+    const input = doc.querySelector('#modalContent .chip-new-input');
+    input.value = text;
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  };
+  typeNames('B-1');
+  assert.match(doc.querySelector('#modalContent .chip-new-error').textContent, /Tên không hợp lệ: B-1/);
+  typeNames('B1, B2 B3');
+  const chips = [...doc.querySelectorAll('#modalContent .chip-option')];
+  assert.deepEqual(chips.map((chip) => chip.dataset.name), ['B1', 'B2', 'B3']);
+  assert.ok(chips.every((chip) => chip.getAttribute('aria-pressed') === 'true'));
+  [...doc.querySelectorAll('#modalContent button')].find((b) => /Xác nhận/.test(b.textContent)).click();
+  assert.equal($('modalBackdrop').hidden, true);
+  assert.deepEqual(plain(window.eval('state.independentGroups.map(g => g.names)')), [['B1', 'B2', 'B3']]);
+});
+
+test('a hypothesis row can be edited in place, even when its expression changes', { skip }, async () => {
+  const env = await boot();
+  const { $, doc, window } = env;
+  $('clearHypBtn').click();
+  clickAdd($, 'A', '2/3');
+  doc.querySelector('#hypothesesList .hyp-edit').click();
+  assert.equal($('hypExpr').value, 'A');
+  assert.equal($('hypValue').value, '2/3', 'an exact fraction comes back as a fraction');
+  $('hypValue').value = '0.5';
+  $('addHypBtn').click();
+  assert.deepEqual(plain(window.eval('state.hypotheses.map(h => [h.key, h.value])')), [['A', 0.5]]);
+  // changing the expression replaces the old fact instead of adding a second one
+  doc.querySelector('#hypothesesList .hyp-edit').click();
+  $('hypExpr').value = 'C';
+  $('addHypBtn').click();
+  assert.deepEqual(plain(window.eval('state.hypotheses.map(h => [h.key, h.value])')), [['C', 0.5]]);
+  assert.equal(window.eval('state.editingKey'), null);
+});
+
+test('TC20 a crafted link cannot inject markup: names are validated, values bounded', { skip }, async () => {
+  const evil = '<img src=x onerror=alert(1)>';
+  const snapshot = {
+    v: 2, mode: 'text', expr: 'P(A)', latex: '',
+    hyps: [{ t: 'A', v: 0.5 }, { t: 'B', v: 2 }, { t: '<b>x</b>', v: 0.1 }],
+    indep: [[evil, 'B'], ['A', 'B']],
+    mutex: [[evil, 'A']],
+    partitions: [[evil, 'B'], ['<svg onload=alert(1)>', 'C', 'D']],
+  };
+  const env = await boot(`#s=${M.encodeShareState(snapshot)}`);
+  const { doc, window } = env;
+  assert.equal(doc.querySelectorAll('img[src="x"], svg[onload], b').length, 0);
+  assert.deepEqual(plain(window.eval('state.independentGroups.map(g => g.names)')), [['A', 'B']]);
+  assert.deepEqual(plain(window.eval('state.mutexPairs')), []);
+  assert.deepEqual(plain(window.eval('state.partitions')), [['C', 'D']]);
+  assert.deepEqual(plain(window.eval('state.hypotheses.map(h => [h.key, h.value])')), [['A', 0.5]]);
 });

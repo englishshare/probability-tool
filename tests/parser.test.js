@@ -36,7 +36,7 @@ test('names with trailing digits stay one set', () => {
 
 test("complement spellings agree: A', A^c, A^{c}, \\overline{A}", () => {
   const k = key("A'");
-  for (const s of ['A^c', 'A^{c}', '\\overline{A}', '\\bar{A}']) assert.equal(key(s), k, s);
+  for (const s of ['A^c', 'A^{c}', '\\overline{A}', '\\bar{A}']) {assert.equal(key(s), k, s);}
   assert.equal(key("(A U B)'"), key('\\overline{A \\cup B}'));
 });
 
@@ -87,10 +87,7 @@ test('parseCanonicalKey inverts canonicalKey', () => {
 });
 
 test('bestFraction recovers small fractions and refuses to guess otherwise', () => {
-  const f = x => {
-    const r = bestFraction(x);
-    return r && `${r.p}/${r.q}${r.exact ? '' : '~'}`;
-  };
+  const f = x => { const r = bestFraction(x); return r && `${r.p}/${r.q}${r.exact ? '' : '~'}`; };
   assert.equal(f(0.875), '7/8');
   assert.equal(f(1 / 3), '1/3');
   assert.equal(f(0.88), '22/25');

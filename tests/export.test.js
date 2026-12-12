@@ -132,5 +132,28 @@ test('the single-file build is a faithful bundle: valid JavaScript, every module
   const bundle = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]).pop();
   assert.doesNotThrow(() => new Function(bundle), 'the inlined script must parse');
   const sources = fs.readdirSync(path.join(__dirname, '..', 'js')).map(f => fs.readFileSync(path.join(__dirname, '..', 'js', f), 'utf-8').trim());
-  for (const src of sources) assert.ok(bundle.includes(src.replace(/<\/script/gi, '<\\/script')), 'a module was altered or dropped by the build');
+  for (const src of sources) {assert.ok(bundle.includes(src.replace(/<\/script/gi, '<\\/script')), 'a module was altered or dropped by the build');}
+});
+
+test('the single-file build keeps its names off window unless a test opts in', () => {
+  const { JSDOM } = require('jsdom');
+  const build = spawnSync('node', [path.join(__dirname, '..', 'scripts', 'build-single-file.js')], { encoding: 'utf-8' });
+  assert.equal(build.status, 0, build.stderr);
+  const html = fs.readFileSync(path.join(__dirname, '..', 'dist', 'cong-cu-xac-suat-tap-hop.html'), 'utf-8');
+  const load = (expose) => new JSDOM(html, {
+    runScripts: 'dangerously',
+    beforeParse(window) {
+      window.katex = { render() {} };
+      window.html2canvas = () => Promise.resolve({ toDataURL: () => '' });
+      window.__XS_EXPOSE__ = expose;
+    },
+  }).window;
+  const closed = load(false);
+  assert.equal(typeof closed.flatten, 'undefined');
+  assert.equal(typeof closed.state, 'undefined');
+  assert.equal(typeof closed.h, 'undefined');
+  assert.ok(closed.document.getElementById('hypothesesList'), 'the page still runs');
+  const open = load(true);
+  assert.equal(typeof open.flatten, 'function');
+  assert.equal(typeof open.state, 'object');
 });
