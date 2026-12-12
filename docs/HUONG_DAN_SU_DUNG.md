@@ -100,7 +100,13 @@ Công việc đang làm dở (biểu thức, giả thiết, khai báo) được 
 Nút **Bảng 2×2** (cạnh các nút khai báo) mở một bảng xác suất của bốn ô `A∩B`, `A∩B'`, `A'∩B`, `A'∩B'`. Điền bốn ô (tổng phải bằng 1) hoặc chỉ ba ô — ô trống tự suy ra. Bấm **Thêm vào giả thiết** để thêm cả bốn giả thiết một lúc; bảng mâu thuẫn với dữ kiện đang có sẽ bị từ chối kèm lý do.
 
 ### Luyện tập
-Nút **Luyện tập** (góc trên) sinh một đề ngẫu nhiên: bù trừ 2–3 biến cố, xác suất có điều kiện, bài suy ngược, độc lập, xung khắc, xác suất toàn phần và Bayes (theo phân hoạch hoặc theo {B, B̄}). Tự tính rồi gõ đáp án (thập phân, `0,667` hay phân số `2/3`) và bấm **Kiểm tra**; **Gợi ý** cho biết nên dùng công thức nào; **Đề khác** sinh đề mới; **Xem lời giải trong công cụ** nạp đề vào công cụ và giải từng bước. Mọi đề đều nhất quán và có đáp án đúng.
+Nút **Luyện tập** (góc trên) sinh một đề ngẫu nhiên: bù trừ 2–3 biến cố, xác suất có điều kiện, bài suy ngược, độc lập, xung khắc, xác suất toàn phần và Bayes (theo phân hoạch hoặc theo {B, B̄}). Tự tính rồi gõ đáp án (thập phân, `0,667` hay phân số `2/3`) và bấm **Kiểm tra**; **Gợi ý** cho biết nên dùng công thức nào; **Xem đáp án** hiện đáp án; **Xem dạng ký hiệu / lời văn** đổi cách trình bày đề; **Đề khác** sinh đề mới; **Xem lời giải trong công cụ** nạp đề vào công cụ và giải từng bước. Mọi đề đều nhất quán và có đáp án đúng.
+
+**Cách chấm đáp án** (chính xác, không có "gần đúng thì cho qua"):
+- Phân số là giá trị chính xác: `3/20`, `6/40` đúng cho 0,15; `15/101` thì không.
+- Số thập phân phải là đáp án **làm tròn đúng** đến số chữ số bạn viết. Với đáp án là số thập phân vô hạn (ví dụ 2/3) cần ít nhất 3 chữ số thập phân: `0.667` đúng, `0.67` bị nhắc là chưa đủ chính xác, `0.666` bị nhắc là đã cắt bớt thay vì làm tròn.
+- Phần trăm: `15%` = `0.15`; `66.67%` = `0.6667`.
+- Các giá trị chỉ *gần* đáp án (`0.1511` cho `0.15`) được báo "gần đúng nhưng chưa chính xác" chứ không tính là đúng.
 
 ### Chia sẻ liên kết
 **Chia sẻ liên kết** sao chép một đường dẫn chứa toàn bộ bài toán (biểu thức, giả thiết, khai báo). Ai mở đường dẫn sẽ thấy đúng bài toán và lời giải hiện ra ngay. Dữ liệu nằm sau dấu `#` của đường dẫn nên **không được gửi tới máy chủ nào**. Lưu ý: nếu bạn đang mở trang trực tiếp từ máy (đường dẫn bắt đầu bằng `file://`) thì người khác chưa mở được — hãy đưa trang lên web (xem hướng dẫn GitHub Pages).
@@ -113,3 +119,13 @@ Nút **Luyện tập** (góc trên) sinh một đề ngẫu nhiên: bù trừ 2�
 
 ### Khi ký hiệu không được hiểu
 Công cụ không còn lặng lẽ bỏ qua ký tự lạ. Gõ `A + B`, `A & B`, `A|~B` hay `\subset` sẽ nhận thông báo cụ thể (kèm gợi ý ký hiệu đúng, như dùng `U` thay `+`, dấu `'` thay `~`). Riêng `u` thường luôn là phép hợp, còn `N` chỉ là phép giao khi đứng giữa hai biểu thức (`A N B`); `P(N)` vẫn hiểu `N` là tên một biến cố.
+
+## 8. Các cải tiến của bản 2.2
+
+- **Khoảng giá trị.** Khi chưa đủ giả thiết để tính ra số, công cụ cho biết đại lượng đó **có thể nằm trong khoảng nào** với các giả thiết hiện có (ví dụ `P(A) = 0.7`, `P(B) = 0.8` ⇒ `P(A ∩ B)` từ 0.5 đến 0.7). Tính bằng quy hoạch tuyến tính, chỉ cho tối đa 6 biến cố.
+- **Lời giải lai.** Nếu phần lớn bài giải được bằng quy tắc nhưng một nút cần "chạy ngược" công thức, chỉ nút đó được suy ra từ hệ phương trình; các bước quy tắc còn lại được giữ. Nhãn kết quả ghi "kết hợp quy tắc và hệ phương trình tuyến tính".
+- **Luật đại số.** `P(A ∪ A')` = 1, `P(A ∩ A')` = 0, `P(A ∪ (A ∩ B))` = `P(A)` được nêu thành bước giải. `P((A ∪ B)')` và `P(A' ∩ B')` được coi là cùng một giả thiết (De Morgan).
+- **Điều kiện bằng 0.** Hỏi `P(A|B)` khi `P(B) = 0` cho thông báo *không xác định* (không phải "thiếu giả thiết").
+- **Sửa giả thiết.** Bấm biểu tượng ✎ cạnh một giả thiết: biểu thức và giá trị được nạp lại vào ô nhập (phân số giữ dạng phân số). Sửa rồi bấm **Thêm** để lưu; nếu bạn đổi cả biểu thức thì giả thiết cũ bị thay.
+- **Khai báo trước khi có giả thiết.** Hộp thoại Độc lập / Xung khắc / Phân hoạch có ô **Biến cố mới**: gõ `B1, B2, B3` rồi Enter để tạo và chọn ngay.
+- **Nhận diện ảnh.** Hiện "Đang nhận diện dòng 2/5…" thay vì đơ trang với ảnh lớn.
